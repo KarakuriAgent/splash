@@ -1162,6 +1162,18 @@ SERVE_OPTIONS = (
             "freeing RAM for higher concurrency (default: 32K)",
         ),
     ),
+    ServeOption(
+        "--photon-retrieve",
+        "requests",
+        dict(
+            type=int,
+            default=2048,
+            metavar="TOKENS",
+            help="maximum raw archive tokens restored via hybrid lexical + GPU "
+            "embedding retrieval (0 disables retrieval and uses latent prefix "
+            "only; default: 2048)",
+        ),
+    ),
 )
 
 
@@ -1226,6 +1238,8 @@ def check_serve_arguments(parser, args):
         parser.error("--photon-head-limit must be non-negative")
     if args.photon_min_tokens < 256:
         parser.error("--photon-min-tokens must be at least 256")
+    if args.photon_retrieve < 0:
+        parser.error("--photon-retrieve must be non-negative")
     if args.photon_sidecar is not None and not args.photon:
         parser.error("--photon-sidecar requires --photon")
 

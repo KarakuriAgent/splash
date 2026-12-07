@@ -351,11 +351,23 @@ class Frontend:
         if getattr(self.backend, "photon", None) is not None:
             native_ctx = self.backend.runtime.capabilities.max_context_tokens
             status["maximum_context_tokens"] = self.max_context
+            retrieve_tokens = (
+                self.backend.photon_config.retrieve_tokens
+                if self.backend.photon_config is not None
+                else 0
+            )
+            if self.backend.photon.learned:
+                mode = "sidecar+hybrid" if retrieve_tokens > 0 else "sidecar"
+            elif retrieve_tokens > 0:
+                mode = "hybrid-retrieval"
+            else:
+                mode = "training-free"
             status["photon"] = {
                 "enabled": True,
-                "mode": "sidecar" if self.backend.photon.learned else "training-free",
+                "mode": mode,
                 "chunk_size": self.backend.photon.chunk_size,
                 "prefix_tokens": self.backend.photon.prefix_tokens,
+                "retrieve_tokens": retrieve_tokens,
                 "local_context_tokens": native_ctx,
                 "logical_context_tokens": self.max_context,
             }

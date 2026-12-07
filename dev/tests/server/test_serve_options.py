@@ -322,6 +322,9 @@ OPTIONS = {
     "--photon-local-context": values(
         "--photon-local-context", ACCEPTED_CONTEXTS, REFUSED_CONTEXTS
     ),
+    "--photon-retrieve": values(
+        "--photon-retrieve", {"0": 0, "2048": 2048, "4096": 4096}, ("-1", "many")
+    ),
 }
 
 

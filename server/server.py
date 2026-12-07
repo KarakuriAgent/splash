@@ -1567,6 +1567,7 @@ def main():
                 head_tokens_limit=args.photon_head_limit,
                 min_prompt_tokens=args.photon_min_tokens,
                 local_context=args.photon_local_context or 32768,
+                retrieve_tokens=args.photon_retrieve,
             )
             if getattr(args, "photon", False)
             else None
@@ -1640,10 +1641,17 @@ def main():
             logical_text = (
                 f"{logical // 1024}K" if logical % 1024 == 0 else f"{logical:,}"
             )
-            kind = "sidecar" if backend.photon.learned else "training-free"
+            retrieve = backend.photon_config.retrieve_tokens if backend.photon_config else 0
+            if backend.photon.learned:
+                kind = "sidecar+hybrid" if retrieve > 0 else "sidecar"
+            elif retrieve > 0:
+                kind = "hybrid-retrieval"
+            else:
+                kind = "training-free"
             mode += (
                 f" · PHOTON({kind}, chunk={backend.photon.chunk_size}, "
-                f"prefix={backend.photon.prefix_tokens}, logical={logical_text})"
+                f"retrieve={retrieve}, prefix={backend.photon.prefix_tokens}, "
+                f"logical={logical_text})"
             )
         print_status(f"Ready · {args.model} · context {context}{mode} · {address}")
         try:

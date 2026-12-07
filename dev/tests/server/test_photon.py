@@ -400,6 +400,7 @@ class PhotonTests(unittest.TestCase):
             head_tokens_limit=128,
             min_prompt_tokens=1024,
             local_context=4096,
+            retrieve_tokens=0,
         )
         be = backend_mod.NativeBackend(
             rt, FakeTokenizer(), request_logger=lambda *_a, **_k: None, photon_config=cfg
@@ -469,6 +470,52 @@ class PhotonTests(unittest.TestCase):
         finally:
             be.close()
             engine_thread.join(timeout=2.0)
+
+    def test_hybrid_retrieval_finds_lexical_and_embedding_needles(self):
+        # 20 chunks of 32 tokens = 640 archive tokens; needle A at chunk 5 (lexical),
+        # needle B at chunk 14 (embedding similarity only).
+        chunk = 32
+        num_chunks = 20
+        archive = [10 + (i % 8) for i in range(chunk * num_chunks)]
+        # Plant rare lexical needle in chunk 5
+        needle_a = (9001, 9002, 9003, 9004)
+        archive[5 * chunk + 4 : 5 * chunk + 8] = needle_a
+        # Plant semantic-only needle in chunk 14
+        needle_b = (8001, 8002, 8003, 8004)
+        archive[14 * chunk + 4 : 14 * chunk + 8] = needle_b
+        archive_t = tuple(archive)
+
+        rng = np.random.default_rng(42)
+        base_vec = rng.normal(0.0, 0.2, size=(1, 32)).astype(np.float32)
+        embeds = base_vec + rng.normal(0.0, 0.01, size=(num_chunks, 32)).astype(np.float32)
+        semantic_dir = rng.normal(0.0, 1.0, size=(32,)).astype(np.float32)
+        embeds[14] = base_vec[0] + semantic_dir
+
+        # Lexical query hits needle A cleanly and expands neighbors.
+        got_lex = photon.select_archive_chunks(
+            archive_t,
+            (9001, 9002, 9003),
+            chunk,
+            chunk * 3,
+            archive_embeds=embeds,
+            query_embed=base_vec[0],
+        )
+        self.assertEqual(len(got_lex), chunk * 3)
+        for tok in needle_a:
+            self.assertIn(tok, got_lex)
+
+        # Pure semantic query (no lexical overlap) hits needle B via GPU embedding cosine.
+        got_sem = photon.select_archive_chunks(
+            archive_t,
+            (77777, 77778),
+            chunk,
+            chunk * 3,
+            archive_embeds=embeds,
+            query_embed=base_vec[0] + semantic_dir,
+        )
+        self.assertEqual(len(got_sem), chunk * 3)
+        for tok in needle_b:
+            self.assertIn(tok, got_sem)
 
 
 if __name__ == "__main__":

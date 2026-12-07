@@ -36,6 +36,7 @@ DEFAULT_PHOTON_TAIL = 1024
 DEFAULT_PHOTON_HEAD_LIMIT = 2048
 DEFAULT_PHOTON_MIN_TOKENS = 4096
 DEFAULT_PHOTON_LOCAL_CONTEXT = 32768
+DEFAULT_PHOTON_RETRIEVE = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +49,7 @@ class PhotonConfig:
     head_tokens_limit: int = DEFAULT_PHOTON_HEAD_LIMIT
     min_prompt_tokens: int = DEFAULT_PHOTON_MIN_TOKENS
     local_context: int = DEFAULT_PHOTON_LOCAL_CONTEXT
+    retrieve_tokens: int = DEFAULT_PHOTON_RETRIEVE
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +217,10 @@ class PhotonHierarchy:
             bytes, tuple[bytes, int, float]
         ] = collections.OrderedDict()
         self._cache_limit = 128
+        self._embed_cache: collections.OrderedDict[
+            bytes, tuple[np.ndarray, int, float]
+        ] = collections.OrderedDict()
+        self._embed_cache_limit = 16
 
     def _load_sidecar(self, path: Path) -> None:
         offset = _resolve_sidecar_offset(path)
@@ -276,6 +282,28 @@ class PhotonHierarchy:
             self._coarse_cache.move_to_end(key)
             while len(self._coarse_cache) > self._cache_limit:
                 self._coarse_cache.popitem(last=False)
+
+    def embed_cache_get(
+        self, key: bytes
+    ) -> tuple[np.ndarray, int, float] | None:
+        with self._cache_lock:
+            hit = self._embed_cache.get(key)
+            if hit is not None:
+                self._embed_cache.move_to_end(key)
+            return hit
+
+    def embed_cache_put(
+        self,
+        key: bytes,
+        chunk_embeds: np.ndarray,
+        hidden_size: int,
+        embedding_rms: float,
+    ) -> None:
+        with self._cache_lock:
+            self._embed_cache[key] = (chunk_embeds, hidden_size, embedding_rms)
+            self._embed_cache.move_to_end(key)
+            while len(self._embed_cache) > self._embed_cache_limit:
+                self._embed_cache.popitem(last=False)
 
     def summarize(
         self,
@@ -429,3 +457,202 @@ def mix_cache_salt(base_salt: int, soft_embeds: bytes) -> int:
     digest = hashlib.sha256(soft_embeds).digest()
     lo, hi = struct.unpack("<QQ", digest[:16])
     return base_salt ^ (lo | (hi << 64))
+
+
+def extract_query_tokens(
+    tail: tuple[int, ...],
+    generation_prompt_tokens: int,
+    max_query_tokens: int = 64,
+) -> tuple[int, ...]:
+    """Return the most recent user-facing tokens from `tail` for chunk retrieval.
+
+    Keeping the query tightly focused on the final question/instruction avoids
+    polluting lexical IDF and embedding similarity with boilerplate log lines
+    that happen to sit earlier inside `tail`.
+    """
+    end = len(tail) - max(0, generation_prompt_tokens)
+    if end <= 0:
+        end = len(tail)
+    start = max(0, end - max(16, max_query_tokens))
+    return tail[start:end]
+
+
+def select_archive_chunks(
+    archive: tuple[int, ...],
+    query_tokens: tuple[int, ...],
+    chunk_size: int,
+    max_retrieve_tokens: int,
+    *,
+    archive_embeds: np.ndarray | None = None,
+    query_embed: np.ndarray | None = None,
+    neighbor_radius: int = 1,
+) -> tuple[int, ...]:
+    """Select the highest-relevance raw token chunks from `archive` in original order.
+
+    Combines:
+      1. Token-level BM25 + bigram IDF matching (exact identifiers, numbers, code)
+      2. Centered + raw GPU chunk embedding cosine similarity (semantic & cross-lingual)
+      3. Embedding salience (deviation from archive mean, highlighting rare records)
+
+    Selected chunks are expanded by `neighbor_radius` on each side to avoid cutting
+    sentences or code blocks across chunk boundaries, merged, and returned in their
+    original chronological order.
+    """
+    n = len(archive)
+    if n == 0 or max_retrieve_tokens <= 0:
+        return ()
+    if n <= max_retrieve_tokens:
+        return archive
+
+    chunk = max(1, chunk_size)
+    num_chunks = (n + chunk - 1) // chunk
+    max_chunks = max(1, max_retrieve_tokens // chunk)
+    if num_chunks <= max_chunks:
+        return archive
+
+    # 1. Lexical BM25 + bigram IDF over query tokens (O(len(archive))).
+    q_uni = set(query_tokens)
+    q_bi = (
+        {(query_tokens[i], query_tokens[i + 1]) for i in range(len(query_tokens) - 1)}
+        if len(query_tokens) >= 2
+        else set()
+    )
+    s_lex = np.zeros(num_chunks, dtype=np.float32)
+    if q_uni:
+        df_uni: dict[int, int] = {}
+        df_bi: dict[tuple[int, int], int] = {}
+        chunk_uni: list[dict[int, int]] = []
+        chunk_bi: list[dict[tuple[int, int], int]] = []
+        for c in range(num_chunks):
+            span = archive[c * chunk : min(n, (c + 1) * chunk)]
+            u_counts: dict[int, int] = {}
+            for tok in span:
+                if tok in q_uni:
+                    u_counts[tok] = u_counts.get(tok, 0) + 1
+            for tok in u_counts:
+                df_uni[tok] = df_uni.get(tok, 0) + 1
+            chunk_uni.append(u_counts)
+
+            b_counts: dict[tuple[int, int], int] = {}
+            if q_bi and len(span) >= 2:
+                prev = span[0]
+                for tok in span[1:]:
+                    pair = (prev, tok)
+                    if pair in q_bi:
+                        b_counts[pair] = b_counts.get(pair, 0) + 1
+                    prev = tok
+                for pair in b_counts:
+                    df_bi[pair] = df_bi.get(pair, 0) + 1
+            chunk_bi.append(b_counts)
+
+        # BM25-style IDF: common boilerplate tokens appearing in most chunks get ~0 weight.
+        idf_uni = {
+            tok: math.log((num_chunks - df + 0.5) / (df + 0.5) + 1.0)
+            for tok, df in df_uni.items()
+        }
+        idf_bi = {
+            pair: math.log((num_chunks - df + 0.5) / (df + 0.5) + 1.0)
+            for pair, df in df_bi.items()
+        }
+        for c in range(num_chunks):
+            score = 0.0
+            for tok, tf in chunk_uni[c].items():
+                score += idf_uni[tok] * (tf / (tf + 1.2))
+            for pair, tf in chunk_bi[c].items():
+                score += 2.0 * idf_bi[pair] * (tf / (tf + 1.2))
+            s_lex[c] = score
+
+    # 2. GPU embedding similarity (centered + raw cosine) + salience.
+    has_emb = (
+        archive_embeds is not None
+        and query_embed is not None
+        and archive_embeds.shape[0] == num_chunks
+        and archive_embeds.ndim == 2
+        and archive_embeds.shape[1] == query_embed.size
+    )
+    if has_emb:
+        assert archive_embeds is not None and query_embed is not None
+        q_vec = query_embed.reshape(-1).astype(np.float32, copy=False)
+        mean_vec = archive_embeds.mean(axis=0, keepdims=True)
+        centered_arch = archive_embeds - mean_vec
+        centered_q = q_vec - mean_vec.reshape(-1)
+
+        c_arch_norm = np.linalg.norm(centered_arch, axis=-1)
+        c_q_norm = float(np.linalg.norm(centered_q))
+        cos_centered = (centered_arch @ centered_q) / (
+            np.maximum(c_arch_norm, 1.0e-6) * max(c_q_norm, 1.0e-6)
+        )
+
+        r_arch_norm = np.linalg.norm(archive_embeds, axis=-1)
+        r_q_norm = float(np.linalg.norm(q_vec))
+        cos_raw = (archive_embeds @ q_vec) / (
+            np.maximum(r_arch_norm, 1.0e-6) * max(r_q_norm, 1.0e-6)
+        )
+
+        emb_raw = 0.5 * cos_centered + 0.5 * cos_raw
+        e_min = float(emb_raw.min())
+        e_span = float(emb_raw.max()) - e_min
+        s_emb = (emb_raw - e_min) / e_span if e_span > 1.0e-6 else np.zeros(num_chunks, dtype=np.float32)
+
+        sal_min = float(c_arch_norm.min())
+        sal_span = float(c_arch_norm.max()) - sal_min
+        s_sal = (
+            (c_arch_norm - sal_min) / sal_span
+            if sal_span > 1.0e-6
+            else np.zeros(num_chunks, dtype=np.float32)
+        )
+    else:
+        s_emb = np.zeros(num_chunks, dtype=np.float32)
+        s_sal = np.zeros(num_chunks, dtype=np.float32)
+
+    max_lex = float(s_lex.max())
+    if max_lex > 0.0:
+        s_lex_norm = s_lex / max_lex
+        if has_emb:
+            combined = 0.65 * s_lex_norm + 0.25 * s_emb + 0.10 * s_sal
+        else:
+            combined = s_lex_norm
+    elif has_emb:
+        combined = 0.70 * s_emb + 0.30 * s_sal
+    else:
+        # Degenerate fallback: keep the most recent archive chunks.
+        start_chunk = max(0, num_chunks - max_chunks)
+        return archive[start_chunk * chunk :]
+
+    # 3. Greedy top-K selection with neighbor window expansion.
+    # Reserve up to 25% of chunk slots for top-salience (high-surprise / outlier)
+    # archive chunks when embeddings are available so rare critical records
+    # (errors, secrets, definitions) survive even cross-lingual or abstract queries.
+    salience_quota = (max_chunks // 4) if (has_emb and max_chunks >= 4) else 0
+    query_quota = max_chunks - salience_quota
+
+    chosen: set[int] = set()
+
+    def _fill_from(order: np.ndarray, limit: int) -> None:
+        for idx_np in order:
+            if len(chosen) >= limit:
+                break
+            idx = int(idx_np)
+            if idx not in chosen:
+                chosen.add(idx)
+            for delta in range(1, neighbor_radius + 1):
+                if len(chosen) >= limit:
+                    break
+                if idx - delta >= 0 and (idx - delta) not in chosen:
+                    chosen.add(idx - delta)
+                if len(chosen) >= limit:
+                    break
+                if idx + delta < num_chunks and (idx + delta) not in chosen:
+                    chosen.add(idx + delta)
+
+    _fill_from(np.argsort(-combined, kind="stable"), query_quota)
+    if salience_quota > 0 and len(chosen) < max_chunks:
+        _fill_from(np.argsort(-s_sal, kind="stable"), max_chunks)
+    if len(chosen) < max_chunks:
+        _fill_from(np.argsort(-combined, kind="stable"), max_chunks)
+
+    # 4. Assemble selected chunks in original chronological order.
+    out: list[int] = []
+    for c in sorted(chosen):
+        out.extend(archive[c * chunk : min(n, (c + 1) * chunk)])
+    return tuple(out)

@@ -1190,81 +1190,213 @@ class NativeBackend:
         t0 = time.monotonic()
         placeholder = self._photon_placeholder_token()
         cache_key = self.photon.cache_key(partition.archive)
-        cached = self.photon.cache_get(cache_key)
-        if cached is not None:
-            parent_bf16, hidden_size, embedding_rms = cached
-        else:
-            remaining = max(1.0, job.deadline - time.monotonic()) if math.isfinite(job.deadline) else 120.0
-            embed_resp = self.runtime.embed_chunks(
-                partition.archive,
-                self.photon.chunk_size,
-                mode=self.photon.embed_mode,
-                chunk_weights=self.photon.chunk_weights,
-                salience=self.photon.salience,
-                timeout=remaining,
-            )
-            if job.cancelled.is_set():
-                return None
-            coarse_embeds = self.photon.summarize(
-                embed_resp.data,
-                embed_resp.hidden_size,
-                embed_resp.num_chunks,
-                embed_resp.embedding_rms,
-            )
-            coarse_prompt = (placeholder,) * embed_resp.num_chunks
-            coarse_salt = photon.mix_cache_salt(0, coarse_embeds)
-            coarse_frame = wire.RequestFrame(
-                request_id=0,
-                priority=job.priority,
-                absolute_deadline_unix_micros=0,
-                remaining_deadline_micros=0,
-                logical_max_output_tokens=0,
-                prompt_tokens=coarse_prompt,
-                sampling=wire.SamplingParameters(),
-                seed=0,
-                constraint=wire.ConstraintMode.NONE,
-                image_spans=(),
-                image_pixels=b"",
-                score_tokens=(),
-                generation_prompt_tokens=0,
-                flags=wire.RequestFlag.EXTRACT_HIDDEN,
-                cache_salt=coarse_salt,
-                thinking_budget=None,
-                head_tokens=0,
-                soft_embed_offset=0,
-                soft_embed_tokens=embed_resp.num_chunks,
-                soft_embeds=coarse_embeds,
-            )
-            coarse_req = engine_runtime.GenerationRequest(
-                coarse_frame,
-                job.deadline,
-                None,
-                wire.request_fingerprint(coarse_frame),
-            )
-            coarse_call = self.runtime.submit(coarse_req)
-            remaining = max(1.0, job.deadline - time.monotonic()) if math.isfinite(job.deadline) else 120.0
-            coarse_call.result(timeout=remaining)
-            hidden_ev = coarse_call.hidden_state
-            if hidden_ev is None:
-                raise RuntimeError("PHOTON coarse pass completed without hidden state")
-            parent_bf16 = hidden_ev.data
-            hidden_size = hidden_ev.hidden_size
-            embedding_rms = embed_resp.embedding_rms
-            self.photon.cache_put(cache_key, parent_bf16, hidden_size, embedding_rms)
+        use_retrieval = self.photon_config.retrieve_tokens > 0
+        use_latent = self.photon.learned or not use_retrieval
 
-        prefix_embeds = self.photon.condition(parent_bf16, hidden_size, embedding_rms)
-        local_prompt = (
-            partition.head
-            + (placeholder,) * self.photon.prefix_tokens
-            + partition.tail
-        )
+        prefix_embeds = b""
+        archive_embeds = None
+        if use_latent:
+            cached = self.photon.cache_get(cache_key)
+            if cached is not None:
+                parent_bf16, hidden_size, embedding_rms = cached
+                if use_retrieval:
+                    emb_hit = self.photon.embed_cache_get(cache_key)
+                    if emb_hit is not None:
+                        archive_embeds = emb_hit[0]
+            else:
+                remaining = (
+                    max(1.0, job.deadline - time.monotonic())
+                    if math.isfinite(job.deadline)
+                    else 120.0
+                )
+                embed_resp = self.runtime.embed_chunks(
+                    partition.archive,
+                    self.photon.chunk_size,
+                    mode=self.photon.embed_mode,
+                    chunk_weights=self.photon.chunk_weights,
+                    salience=self.photon.salience,
+                    timeout=remaining,
+                )
+                if job.cancelled.is_set():
+                    return None
+                if use_retrieval:
+                    arr = photon.bf16_bytes_to_f32(embed_resp.data)
+                    mean_elems = embed_resp.num_chunks * embed_resp.hidden_size
+                    archive_embeds = arr[:mean_elems].reshape(
+                        embed_resp.num_chunks, embed_resp.hidden_size
+                    )
+                    self.photon.embed_cache_put(
+                        cache_key,
+                        archive_embeds,
+                        embed_resp.hidden_size,
+                        embed_resp.embedding_rms,
+                    )
+                coarse_embeds = self.photon.summarize(
+                    embed_resp.data,
+                    embed_resp.hidden_size,
+                    embed_resp.num_chunks,
+                    embed_resp.embedding_rms,
+                )
+                coarse_prompt = (placeholder,) * embed_resp.num_chunks
+                coarse_salt = photon.mix_cache_salt(0, coarse_embeds)
+                coarse_frame = wire.RequestFrame(
+                    request_id=0,
+                    priority=job.priority,
+                    absolute_deadline_unix_micros=0,
+                    remaining_deadline_micros=0,
+                    logical_max_output_tokens=0,
+                    prompt_tokens=coarse_prompt,
+                    sampling=wire.SamplingParameters(),
+                    seed=0,
+                    constraint=wire.ConstraintMode.NONE,
+                    image_spans=(),
+                    image_pixels=b"",
+                    score_tokens=(),
+                    generation_prompt_tokens=0,
+                    flags=wire.RequestFlag.EXTRACT_HIDDEN,
+                    cache_salt=coarse_salt,
+                    thinking_budget=None,
+                    head_tokens=0,
+                    soft_embed_offset=0,
+                    soft_embed_tokens=embed_resp.num_chunks,
+                    soft_embeds=coarse_embeds,
+                )
+                coarse_req = engine_runtime.GenerationRequest(
+                    coarse_frame,
+                    job.deadline,
+                    None,
+                    wire.request_fingerprint(coarse_frame),
+                )
+                coarse_call = self.runtime.submit(coarse_req)
+                remaining = (
+                    max(1.0, job.deadline - time.monotonic())
+                    if math.isfinite(job.deadline)
+                    else 120.0
+                )
+                coarse_call.result(timeout=remaining)
+                hidden_ev = coarse_call.hidden_state
+                if hidden_ev is None:
+                    raise RuntimeError("PHOTON coarse pass completed without hidden state")
+                parent_bf16 = hidden_ev.data
+                hidden_size = hidden_ev.hidden_size
+                embedding_rms = embed_resp.embedding_rms
+                self.photon.cache_put(cache_key, parent_bf16, hidden_size, embedding_rms)
+
+            prefix_embeds = self.photon.condition(parent_bf16, hidden_size, embedding_rms)
+
+        retrieved: tuple[int, ...] = ()
+        if use_retrieval:
+            prefix_slot_len = self.photon.prefix_tokens if use_latent else 0
+            out_reserve = min(job.max_new_tokens, max(1, native_ctx // 4))
+            retrieve_budget = min(
+                self.photon_config.retrieve_tokens,
+                max(
+                    0,
+                    native_ctx
+                    - out_reserve
+                    - len(partition.head)
+                    - prefix_slot_len
+                    - len(partition.tail),
+                ),
+            )
+            if retrieve_budget > 0:
+                query_tokens = photon.extract_query_tokens(
+                    partition.tail, partition.generation_prompt_tokens
+                )
+                query_embed = None
+                if archive_embeds is None:
+                    emb_hit = self.photon.embed_cache_get(cache_key)
+                    if emb_hit is not None:
+                        archive_embeds = emb_hit[0]
+                    else:
+                        remaining = (
+                            max(1.0, job.deadline - time.monotonic())
+                            if math.isfinite(job.deadline)
+                            else 120.0
+                        )
+                        # Batch archive + query into one GPU embed call when archive
+                        # is chunk-aligned and query fits in a single chunk.
+                        can_batch_query = (
+                            bool(query_tokens)
+                            and len(partition.archive) % self.photon.chunk_size == 0
+                            and len(query_tokens) <= self.photon.chunk_size
+                        )
+                        tokens_to_embed = (
+                            partition.archive + query_tokens
+                            if can_batch_query
+                            else partition.archive
+                        )
+                        embed_resp = self.runtime.embed_chunks(
+                            tokens_to_embed,
+                            self.photon.chunk_size,
+                            mode=0,
+                            timeout=remaining,
+                        )
+                        if job.cancelled.is_set():
+                            return None
+                        all_embeds = photon.bf16_bytes_to_f32(
+                            embed_resp.data
+                        ).reshape(embed_resp.num_chunks, embed_resp.hidden_size)
+                        if can_batch_query:
+                            archive_embeds = all_embeds[:-1]
+                            query_embed = all_embeds[-1]
+                        else:
+                            archive_embeds = all_embeds
+                        self.photon.embed_cache_put(
+                            cache_key,
+                            archive_embeds,
+                            embed_resp.hidden_size,
+                            embed_resp.embedding_rms,
+                        )
+                if query_tokens and query_embed is None:
+                    remaining = (
+                        max(1.0, job.deadline - time.monotonic())
+                        if math.isfinite(job.deadline)
+                        else 120.0
+                    )
+                    q_resp = self.runtime.embed_chunks(
+                        query_tokens,
+                        min(len(query_tokens), 2048),
+                        mode=0,
+                        timeout=remaining,
+                    )
+                    if job.cancelled.is_set():
+                        return None
+                    query_embed = (
+                        photon.bf16_bytes_to_f32(q_resp.data)
+                        .reshape(q_resp.num_chunks, q_resp.hidden_size)
+                        .mean(axis=0)
+                    )
+                retrieved = photon.select_archive_chunks(
+                    partition.archive,
+                    query_tokens,
+                    self.photon.chunk_size,
+                    retrieve_budget,
+                    archive_embeds=archive_embeds,
+                    query_embed=query_embed,
+                )
+
+        if use_latent:
+            local_prompt = (
+                partition.head
+                + (placeholder,) * self.photon.prefix_tokens
+                + retrieved
+                + partition.tail
+            )
+            local_salt = photon.mix_cache_salt(job.cache_salt, prefix_embeds)
+            soft_offset = len(partition.head)
+            soft_tokens = self.photon.prefix_tokens
+        else:
+            local_prompt = partition.head + retrieved + partition.tail
+            local_salt = job.cache_salt
+            soft_offset = 0
+            soft_tokens = 0
         local_max_out = max(1, min(job.max_new_tokens, native_ctx - len(local_prompt)))
         constraint = (
             wire.ConstraintMode.TOKEN_MASK
             if job.constraint is not None
             else wire.ConstraintMode.NONE
         )
-        local_salt = photon.mix_cache_salt(job.cache_salt, prefix_embeds)
         state.photon_original_prompt_tokens = len(job.prompt_tokens)
         state.photon_coarse_ms = (time.monotonic() - t0) * 1000.0
         frame = wire.RequestFrame(
@@ -1285,8 +1417,8 @@ class NativeBackend:
             cache_salt=local_salt,
             thinking_budget=self._thinking_budget(job),
             head_tokens=min(len(partition.head), len(local_prompt) - 1),
-            soft_embed_offset=len(partition.head),
-            soft_embed_tokens=self.photon.prefix_tokens,
+            soft_embed_offset=soft_offset,
+            soft_embed_tokens=soft_tokens,
             soft_embeds=prefix_embeds,
         )
         return engine_runtime.GenerationRequest(
