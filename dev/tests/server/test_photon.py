@@ -95,16 +95,26 @@ class PhotonTests(unittest.TestCase):
         short = tuple(range(500))
         self.assertIsNone(photon.partition_prompt(short, 100, 4, cfg, 4096, 256))
 
-        # Long prompt splits into head, archive, tail.
+        # Long prompt splits into head, snapped archive, and tail (>= tail_tokens).
         long_prompt = tuple(range(6000))
         part = photon.partition_prompt(long_prompt, 300, 5, cfg, 4096, 512)
         self.assertIsNotNone(part)
         assert part is not None
         self.assertEqual(len(part.head), 256)
-        self.assertEqual(len(part.tail), 512)
-        self.assertEqual(len(part.archive), 6000 - 256 - 512)
+        self.assertGreaterEqual(len(part.tail), 512)
+        self.assertEqual(len(part.archive) % 512, 0)
         self.assertEqual(part.head + part.archive + part.tail, long_prompt)
         self.assertEqual(part.generation_prompt_tokens, 5)
+
+        # Follow-up prompt with a slightly different/longer question keeps the
+        # exact same archive prefix so both coarse cache and local KV cache hit.
+        followup = long_prompt[:-20] + tuple(range(100000, 100035))
+        part2 = photon.partition_prompt(followup, 300, 5, cfg, 4096, 512)
+        self.assertIsNotNone(part2)
+        assert part2 is not None
+        self.assertEqual(part2.head, part.head)
+        self.assertEqual(part2.archive, part.archive)
+        self.assertEqual(part2.tail[: len(part.tail) - 20], part.tail[:-20])
 
     def test_training_free_condition_matches_rms(self):
         cfg = photon.PhotonConfig(enabled=True, chunk_size=64, prefix_tokens=8)
@@ -428,11 +438,34 @@ class PhotonTests(unittest.TestCase):
                 self.assertEqual(result.completion_tokens, 1)
 
             self.assertEqual(len(local_calls), 4)
-            # Local prompts were compressed down to head(100) + prefix(8) + tail(256) = 364 tokens!
+            # Archive snaps to 256-token stride: head(100) + prefix(8) + tail(268) = 376 tokens.
             for _rid, plen, _mout in local_calls:
-                self.assertEqual(plen, 364)
-            self.assertGreaterEqual(len(coarse_calls), 3)
-            self.assertLessEqual(len(coarse_calls), 4)
+                self.assertEqual(plen, 376)
+            coarse_before = len(coarse_calls)
+            self.assertGreaterEqual(coarse_before, 3)
+            self.assertLessEqual(coarse_before, 4)
+
+            # Follow-up on worker 0's prompt with a slightly longer question reuses
+            # the cached coarse summary (0 extra coarse calls).
+            prompt0_followup = list(jobs[0].prompt_tokens[:-12]) + list(range(9000, 9025))
+            followup_job = backend_mod.Job(
+                request_id=99,
+                prompt_tokens=prompt0_followup,
+                max_new_tokens=64,
+                seed=0,
+                sampling=wire.SamplingParameters(),
+                deadline=float("inf"),
+                head_tokens=100,
+                generation_prompt_tokens=4,
+            )
+            be.submit(followup_job)
+            while True:
+                ev = followup_job.events.get(timeout=5.0)
+                if ev[0] in ("done", "error"):
+                    self.assertEqual(ev[0], "done")
+                    break
+            self.assertEqual(len(coarse_calls), coarse_before)
+            self.assertEqual(len(local_calls), 5)
         finally:
             be.close()
             engine_thread.join(timeout=2.0)

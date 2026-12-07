@@ -379,11 +379,33 @@ def partition_prompt(
     if head_keep + tail_keep >= n:
         return None
 
-    archive_len = n - head_keep - tail_keep
-    if not must_compress and archive_len < chunk * 2:
+    raw_archive_len = n - head_keep - tail_keep
+    min_archive = 1 if must_compress else chunk * 2
+    if raw_archive_len < min_archive:
         return None
-    if archive_len < 1:
-        return None
+
+    # Snap archive length down to a forward stride boundary (preferring a
+    # multi-chunk stride up to min(tail_keep, 512), falling back to chunk size)
+    # so appending follow-up questions or multi-turn replies keeps the archive
+    # identical across turns. That gives both 0 ms PHOTON coarse cache hits and
+    # native KV prefix cache hits on (head + soft_prefix + unchanged tail).
+    snap_candidates: list[int] = []
+    stride = chunk * max(1, min(tail_keep, 512) // chunk)
+    if stride > chunk:
+        snap_candidates.append(stride)
+    if chunk > 1:
+        snap_candidates.append(chunk)
+
+    archive_len = raw_archive_len
+    for snap in snap_candidates:
+        snapped = (raw_archive_len // snap) * snap
+        if snapped < min_archive:
+            continue
+        new_tail_keep = n - head_keep - snapped
+        if head_keep + prefix + new_tail_keep <= local_budget:
+            archive_len = snapped
+            tail_keep = new_tail_keep
+            break
 
     # Ensure coarse pass itself fits within native_max_context.
     num_chunks = (archive_len + chunk - 1) // chunk
@@ -391,8 +413,8 @@ def partition_prompt(
         return None
 
     head = prompt_tokens[:head_keep]
-    archive = prompt_tokens[head_keep : n - tail_keep]
-    tail = prompt_tokens[n - tail_keep :]
+    archive = prompt_tokens[head_keep : head_keep + archive_len]
+    tail = prompt_tokens[head_keep + archive_len :]
     gen_prompt = min(generation_prompt_tokens, len(tail) - 1) if len(tail) > 1 else 0
     return PromptPartition(
         head=head,
