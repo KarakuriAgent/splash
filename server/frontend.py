@@ -181,6 +181,8 @@ class GenerationOptions:
     # The thinking tokens of a request that thinks, after which its thinking
     # closes; None for no cap.
     thinking_token_budget: int | None
+    # Per-request PHOTON override (True/False/None).
+    photon: bool | None = None
 
 
 class Frontend:
@@ -350,12 +352,11 @@ class Frontend:
         status["capabilities"] = {"max_context_tokens": self.max_context}
         if getattr(self.backend, "photon", None) is not None:
             native_ctx = self.backend.runtime.capabilities.max_context_tokens
-            status["maximum_context_tokens"] = self.max_context
-            retrieve_tokens = (
-                self.backend.photon_config.retrieve_tokens
-                if self.backend.photon_config is not None
-                else 0
-            )
+            cfg = self.backend.photon_config
+            retrieve_tokens = cfg.retrieve_tokens if cfg is not None else 0
+            opt_in = bool(cfg.opt_in) if cfg is not None else False
+            if not opt_in:
+                status["maximum_context_tokens"] = self.max_context
             if self.backend.photon.learned:
                 mode = "sidecar+hybrid" if retrieve_tokens > 0 else "sidecar"
             elif retrieve_tokens > 0:
@@ -364,6 +365,7 @@ class Frontend:
                 mode = "training-free"
             status["photon"] = {
                 "enabled": True,
+                "opt_in": opt_in,
                 "mode": mode,
                 "chunk_size": self.backend.photon.chunk_size,
                 "prefix_tokens": self.backend.photon.prefix_tokens,
@@ -557,6 +559,7 @@ class Frontend:
                 COMPLETION_DEFAULT_MAX_TOKENS if requested is None else requested,
                 prompt_tokens,
                 "max_tokens",
+                photon_override=options.photon,
             )
             return self._generation_job(
                 options, prompt_tokens, max_new, deadline, flags
@@ -1034,7 +1037,9 @@ class Frontend:
                 if "max_completion_tokens" in body
                 else "max_tokens"
             )
-        max_new = self._output_budget(requested, prompt_tokens, output_field)
+        max_new = self._output_budget(
+            requested, prompt_tokens, output_field, photon_override=options.photon
+        )
         return self._generation_job(
             options,
             prompt_tokens,
@@ -1150,6 +1155,9 @@ class Frontend:
             )
         elif budget == -1:
             budget = None
+        photon_flag = body.get("photon")
+        if photon_flag is not None and not isinstance(photon_flag, bool):
+            raise APIError(400, "photon must be a boolean")
         return GenerationOptions(
             wire.SamplingParameters(top_k=top_k, **numbers),
             stop_sequences,
@@ -1158,15 +1166,26 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             budget,
+            photon_flag,
         )
 
-    def _output_budget(self, requested, prompt_tokens, field):
+    def _effective_max_context(self, photon_override):
+        active_fn = getattr(self.backend, "photon_active_for", None)
+        if callable(active_fn) and not active_fn(photon_override):
+            rt = getattr(self.backend, "runtime", None)
+            caps = getattr(rt, "capabilities", None)
+            if caps is not None and getattr(caps, "max_context_tokens", None):
+                return caps.max_context_tokens
+        return self.max_context
+
+    def _output_budget(self, requested, prompt_tokens, field, *, photon_override=None):
         """The output token budget requested under the API's field name. It is
         a ceiling: a request generates up to the end of the context window
         its prompt leaves, all of it when the request names no budget."""
-        if len(prompt_tokens) >= self.max_context:
-            raise ContextLengthError(len(prompt_tokens), self.max_context - 1)
-        remaining = self.max_context - len(prompt_tokens)
+        limit = self._effective_max_context(photon_override)
+        if len(prompt_tokens) >= limit:
+            raise ContextLengthError(len(prompt_tokens), limit - 1)
+        remaining = limit - len(prompt_tokens)
         max_new = remaining if requested is None else requested
         if not isinstance(max_new, int) or isinstance(max_new, bool) or max_new <= 0:
             raise APIError(400, f"{field} must be a positive integer")
@@ -1192,5 +1211,6 @@ class Frontend:
             stop_sequences=options.stop_sequences,
             flags=flags,
             public_id=secrets.token_hex(16),
+            photon_override=options.photon,
             **fields,
         )

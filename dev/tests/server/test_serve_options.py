@@ -325,6 +325,10 @@ OPTIONS = {
     "--photon-retrieve": values(
         "--photon-retrieve", {"0": 0, "2048": 2048, "4096": 4096}, ("-1", "many")
     ),
+    "--photon-opt-in": (
+        [(["--photon", "--photon-opt-in"], True)],
+        [["--photon-opt-in"]],
+    ),
 }
 
 

@@ -517,6 +517,32 @@ class PhotonTests(unittest.TestCase):
         for tok in needle_b:
             self.assertIn(tok, got_sem)
 
+    def test_opt_in_preserves_native_context_and_respects_per_request_override(self):
+        parser = argparse.ArgumentParser()
+        serve_options.add_serve_arguments(parser)
+        args = parser.parse_args(
+            ["--photon", "--photon-opt-in", "--max-context=131072"]
+        )
+        serve_options.check_serve_arguments(parser, args)
+        eng = serve_options.engine_argv(args)
+        # In opt-in mode, native MAX_CONTEXT is NOT forcibly clamped to 32K.
+        self.assertEqual(eng[0], "131072")
+
+        # Verify NativeBackend.photon_active_for under opt_in=True vs opt_in=False.
+        cfg_opt = photon.PhotonConfig(enabled=True, opt_in=True)
+        dummy = object.__new__(backend_mod.NativeBackend)
+        dummy.photon = photon.PhotonHierarchy(cfg_opt)
+        dummy.photon_config = cfg_opt
+        self.assertFalse(dummy.photon_active_for(None))
+        self.assertFalse(dummy.photon_active_for(False))
+        self.assertTrue(dummy.photon_active_for(True))
+
+        cfg_all = photon.PhotonConfig(enabled=True, opt_in=False)
+        dummy.photon_config = cfg_all
+        self.assertTrue(dummy.photon_active_for(None))
+        self.assertFalse(dummy.photon_active_for(False))
+        self.assertTrue(dummy.photon_active_for(True))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1568,6 +1568,7 @@ def main():
                 min_prompt_tokens=args.photon_min_tokens,
                 local_context=args.photon_local_context or 32768,
                 retrieve_tokens=args.photon_retrieve,
+                opt_in=args.photon_opt_in,
             )
             if getattr(args, "photon", False)
             else None
@@ -1648,8 +1649,9 @@ def main():
                 kind = "hybrid-retrieval"
             else:
                 kind = "training-free"
+            opt_tag = ", opt-in" if (backend.photon_config and backend.photon_config.opt_in) else ""
             mode += (
-                f" · PHOTON({kind}, chunk={backend.photon.chunk_size}, "
+                f" · PHOTON({kind}{opt_tag}, chunk={backend.photon.chunk_size}, "
                 f"retrieve={retrieve}, prefix={backend.photon.prefix_tokens}, "
                 f"logical={logical_text})"
             )

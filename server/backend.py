@@ -225,6 +225,8 @@ class Job:
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
     latency: RequestLatency | None = None
+    # Per-request PHOTON override: True forces on, False forces off, None uses server default.
+    photon_override: bool | None = None
 
     @property
     def may_call_tools(self):
@@ -1160,6 +1162,14 @@ class NativeBackend:
         )
         return max(native, limit)
 
+    def photon_active_for(self, override: bool | None) -> bool:
+        """Whether PHOTON compression is active for a request with `override`."""
+        if self.photon is None or self.photon_config is None:
+            return False
+        if override is not None:
+            return bool(override)
+        return not self.photon_config.opt_in
+
     def _photon_placeholder_token(self):
         eos = getattr(self.tokenizer, "eos_token_id", None)
         if isinstance(eos, list) and eos:
@@ -1545,7 +1555,7 @@ class NativeBackend:
         )
         state = _JobState(job, streamer)
         use_photon = (
-            self.photon is not None
+            self.photon_active_for(job.photon_override)
             and self._photon_executor is not None
             and not job.image_spans
             and not job.score_tokens

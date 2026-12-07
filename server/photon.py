@@ -50,6 +50,7 @@ class PhotonConfig:
     min_prompt_tokens: int = DEFAULT_PHOTON_MIN_TOKENS
     local_context: int = DEFAULT_PHOTON_LOCAL_CONTEXT
     retrieve_tokens: int = DEFAULT_PHOTON_RETRIEVE
+    opt_in: bool = False
 
 
 @dataclass(frozen=True, slots=True)

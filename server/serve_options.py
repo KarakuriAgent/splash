@@ -1174,6 +1174,16 @@ SERVE_OPTIONS = (
             "only; default: 2048)",
         ),
     ),
+    ServeOption(
+        "--photon-opt-in",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="activate PHOTON only for requests setting photon=true (keeps "
+            "default requests uncompressed and preserves the native --max-context)",
+        ),
+    ),
 )
 
 
@@ -1240,6 +1250,8 @@ def check_serve_arguments(parser, args):
         parser.error("--photon-min-tokens must be at least 256")
     if args.photon_retrieve < 0:
         parser.error("--photon-retrieve must be non-negative")
+    if args.photon_opt_in and not args.photon:
+        parser.error("--photon-opt-in requires --photon")
     if args.photon_sidecar is not None and not args.photon:
         parser.error("--photon-sidecar requires --photon")
 
@@ -1274,7 +1286,7 @@ def engine_argv(args):
             positional[engine.at] = engine.text(value)
         else:
             flags.extend((engine.at, engine.text(value)))
-    if getattr(args, "photon", False):
+    if getattr(args, "photon", False) and not getattr(args, "photon_opt_in", False):
         local_ctx = getattr(args, "photon_local_context", None)
         if local_ctx is not None and (
             args.max_context is None or args.max_context > local_ctx
