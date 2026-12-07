@@ -6,6 +6,7 @@
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
+#include "model/Bfloat16.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/KvHistoryStream.hpp"
@@ -418,6 +419,8 @@ struct Runtime::Impl {
     };
     std::optional<DraftRebuild> draftRebuild;
     std::vector<ImageState> images;
+    SoftEmbedSpan softEmbed{};
+    MetalBuffer softEmbeds;
     // What its activation took from a cached state: the images that end
     // there were left out (ModelRequest::restoredTokens).
     uint32_t restoredTokens = 0;
@@ -1293,6 +1296,23 @@ struct Runtime::Impl {
     return runs;
   }
 
+  void addSoftEmbedRows(CommandGraph &graph, const Request &entry, const ModelBatchItem &item,
+                        const MetalBuffer &hidden, uint32_t rowBegin) const {
+    if (entry.softEmbed.empty() || !entry.softEmbeds)
+      return;
+    const uint64_t chunkBegin = item.logicalPosition;
+    const uint64_t chunkEnd = chunkBegin + item.tokenCount;
+    const uint64_t begin = std::max<uint64_t>(chunkBegin, entry.softEmbed.offset);
+    const uint64_t end = std::min<uint64_t>(chunkEnd, entry.softEmbed.end());
+    if (begin >= end)
+      return;
+    const uint32_t width = geometry.target.hiddenSize;
+    ops::RowCopy::add(graph, entry.softEmbeds,
+                      {static_cast<uint32_t>(begin - entry.softEmbed.offset), width, 0}, hidden,
+                      {rowBegin + static_cast<uint32_t>(begin - chunkBegin), width, 0},
+                      static_cast<uint32_t>(end - begin), width);
+  }
+
   // The request's next 64 random bits: splitmix64 of its seed and counter.
   static uint64_t nextBits(Request &entry) noexcept {
     uint64_t value =
@@ -1674,7 +1694,7 @@ struct Runtime::Impl {
   // cycle reads it of, one that scores or whose prompt selects its one
   // token, indexes no prompt: 84-89 bytes a token, 23 MB at 262K tokens.
   static void followPrompt(Request &entry, uint64_t end) {
-    if (!entry.scoreTokens.empty() || entry.maxNewTokens < 2)
+    if (!entry.scoreTokens.empty() || (entry.flags & RequestExtractHidden) || entry.maxNewTokens < 2)
       return;
     LookupIndex &index = entry.lookup;
     const size_t held = index.tokens().size();
@@ -2365,6 +2385,7 @@ struct Runtime::Impl {
                       decodeArena->rows(TargetTensor::Hidden0, {lane, 1}), {0, hidden, 0}, 1,
                       hidden);
     if (entry.constraint != ConstraintMode::None) return std::nullopt;
+    if (entry.flags & RequestExtractHidden) return std::nullopt;
     const bool scoring = !entry.scoreTokens.empty();
     if (!scoring && samplingEnabled(entry)) uploadInitialUniform(entry, lane);
     return InitialSelection{&entry, lane, !scoring};
@@ -2465,8 +2486,10 @@ struct Runtime::Impl {
         const PrefillSequence &sequence = chunk.sequences[s];
         const ModelBatchItem &part = sequence.part;
         std::vector<QwenTargetImageRows> &imageRows = imageRuns.emplace_back();
-        if (begins)
+        if (begins) {
           imageRows = addImageRows(graph, encodes, *sequence.entry, part, model.buffers.hidden[0], sequence.rowBegin);
+          addSoftEmbedRows(graph, *sequence.entry, part, model.buffers.hidden[0], sequence.rowBegin);
+        }
         const GdnParityBuffers &in = *from[sequence.lane], &out = *written[c][s];
         from[sequence.lane] = &out;
         QwenTargetPrefillSequence &destination = sequences[c].emplace_back();
@@ -3766,6 +3789,16 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
     entry.thinking = Impl::Request::Thinking{*request.thinkingBudget};
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
+  if (!request.softEmbed.empty()) {
+    const uint64_t expected = uint64_t{request.softEmbed.tokens} * impl_->geometry.target.hiddenSize;
+    if (request.softEmbed.end() > request.prompt.size() || request.softEmbeds.size() != expected) {
+      throw std::invalid_argument("soft embedding payload does not match target hidden size");
+    }
+    entry.softEmbed = request.softEmbed;
+    entry.softEmbeds = impl_->backend.allocateBuffer(expected * sizeof(uint16_t), BufferStorage::Shared,
+                                                     "photon-soft-embeds");
+    std::memcpy(entry.softEmbeds.contents(), request.softEmbeds.data(), expected * sizeof(uint16_t));
+  }
   std::vector<Impl::ImageState> images;
   const StateAdmission admission = impl_->activate(request, stateLane, images);
   if (!admission.granted())
@@ -3994,8 +4027,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
       }
       // The anchor this chunk selects when it completes a generation prompt.
       std::optional<uint32_t> selected;
+      const bool extractHidden = (entry.flags & RequestExtractHidden) != 0;
       if (nextLength == entry.promptTokens && !entry.replayingGeneration &&
-          entry.scoreTokens.empty() && entry.constraint == ConstraintMode::None) {
+          entry.scoreTokens.empty() && !extractHidden &&
+          entry.constraint == ConstraintMode::None) {
         selected = impl->initialToken(lane);
         if (std::string failure = impl->invalidSelection({&*selected, 1}, lane, 1);
             !failure.empty()) {
@@ -4032,7 +4067,22 @@ Runtime::prefillAsync(const BatchPlan &plan,
                              DecodeStage::Regular, 0, 0};
       if (entry.promptComplete && !entry.replayingGeneration) {
         entry.pendingToken.reset();
-        if (!entry.scoreTokens.empty()) {
+        if (extractHidden) {
+          const uint32_t hidden = impl->geometry.target.hiddenSize;
+          const uint16_t *row = contents<uint16_t>(
+              impl->decodeArena->rows(TargetTensor::Hidden0, {lane, 1}),
+              "target final hidden");
+          result.finalHidden.assign(row, row + hidden);
+          for (uint16_t bits : result.finalHidden) {
+            if (!std::isfinite(widenBfloat16(bits))) {
+              result.finalHidden.clear();
+              result.failure = "target final hidden is not finite";
+              entry.resultInvalid = true;
+              break;
+            }
+          }
+          result.finished = true;
+        } else if (!entry.scoreTokens.empty()) {
           // Score-only: read the raw fp32 logits at the final prompt position
           // (the lane's row) in requested order.
           const float *row =
@@ -4497,6 +4547,204 @@ void Runtime::end(uint64_t requestId) {
     impl_->releaseLane(found->second);
   impl_->requests.erase(found);
   impl_->releaseLeftStaging();
+}
+
+uint32_t Runtime::hiddenSize() const noexcept {
+  return impl_->geometry.target.hiddenSize;
+}
+
+PhotonChunkEmbedResult
+Runtime::summarizeTokenChunks(const PhotonChunkEmbedInput &input) {
+  const uint32_t hidden = impl_->geometry.target.hiddenSize;
+  const uint32_t vocab = impl_->geometry.target.vocabularySize;
+  const uint32_t chunkSize = input.chunkSize;
+  if (!chunkSize || chunkSize > 2048 || input.tokens.empty() || input.mode > 1) {
+    throw std::invalid_argument("invalid PHOTON chunk embed request");
+  }
+  if (!input.chunkWeights.empty() && input.chunkWeights.size() != chunkSize) {
+    throw std::invalid_argument("PHOTON chunk weights length mismatch");
+  }
+  if (!input.salience.empty() && input.salience.size() != hidden) {
+    throw std::invalid_argument("PHOTON salience width mismatch");
+  }
+  if (input.mode == 1 && (chunkSize < 4 || chunkSize % 4 != 0)) {
+    throw std::invalid_argument("PHOTON sidecar mode requires chunk size divisible by 4");
+  }
+  for (uint32_t token : input.tokens) {
+    if (token >= vocab) {
+      throw std::invalid_argument("PHOTON chunk embed token is out of vocabulary");
+    }
+  }
+
+  const size_t totalTokens = input.tokens.size();
+  const uint32_t numChunks =
+      static_cast<uint32_t>((totalTokens + chunkSize - 1) / chunkSize);
+  const uint32_t firstPartial = static_cast<uint32_t>(totalTokens % chunkSize);
+  const uint32_t firstOffset = firstPartial ? (chunkSize - firstPartial) : 0;
+
+  // Default recency-biased chunk weights matching PHOTON hierarchy init.
+  std::vector<float> defaultWeights;
+  std::span<const float> weights = input.chunkWeights;
+  if (weights.empty()) {
+    defaultWeights.resize(chunkSize);
+    if (chunkSize == 1) {
+      defaultWeights[0] = 0.0F;
+    } else {
+      for (uint32_t i = 0; i < chunkSize; ++i) {
+        defaultWeights[i] = -0.5F + float(i) / float(chunkSize - 1);
+      }
+    }
+    weights = defaultWeights;
+  }
+
+  // Batch token embedding lookup on GPU into reusable Shared staging buffers.
+  constexpr uint32_t kBatchRows = kPrefillRows;
+  const uint32_t batchCap = static_cast<uint32_t>(std::min<size_t>(totalTokens, kBatchRows));
+  MetalBuffer tokenBuf = impl_->backend.allocateBuffer(
+      uint64_t{batchCap} * sizeof(uint32_t), BufferStorage::Shared, "photon-embed-tokens");
+  MetalBuffer embedBuf = impl_->backend.allocateBuffer(
+      uint64_t{batchCap} * hidden * sizeof(uint16_t), BufferStorage::Shared, "photon-embed-rows");
+
+  // Running per-chunk accumulators.
+  std::vector<float> chunkRows(uint64_t{chunkSize} * hidden, 0.0F);
+  std::vector<float> logits(chunkSize, -std::numeric_limits<float>::infinity());
+  std::vector<float> mean(hidden, 0.0F);
+  std::vector<float> pooled(input.mode == 1 ? uint64_t{4} * hidden : 0, 0.0F);
+
+  PhotonChunkEmbedResult result;
+  result.hiddenSize = hidden;
+  result.numChunks = numChunks;
+  result.mode = input.mode;
+  const uint64_t summaryElements = uint64_t{numChunks} * hidden;
+  const uint64_t pooledElements = input.mode == 1 ? uint64_t{numChunks} * 4 * hidden : 0;
+  result.data.resize(static_cast<size_t>(summaryElements + pooledElements));
+
+  // Estimate embedding RMS across the input tokens (exact mean square).
+  double sumSquares = 0.0;
+  uint64_t totalElements = 0;
+
+  // First pass streams batches through GPU embedding table and processes chunks.
+  uint32_t currentChunk = 0;
+  uint32_t slotInChunk = firstOffset;
+  std::vector<std::vector<float>> rawMeans;
+  if (input.mode == 0) {
+    rawMeans.resize(numChunks);
+  }
+
+  auto flushChunk = [&](uint32_t chunkIdx, uint32_t startSlot) {
+    const float invSqrtH = 1.0F / std::sqrt(float(hidden));
+    // Compute per-slot RMS scale estimate from valid rows in this chunk when salience is set.
+    double chunkSq = 0.0;
+    uint64_t validCount = chunkSize - startSlot;
+    for (uint32_t s = startSlot; s < chunkSize; ++s) {
+      const float *row = chunkRows.data() + uint64_t{s} * hidden;
+      for (uint32_t j = 0; j < hidden; ++j)
+        chunkSq += double(row[j]) * double(row[j]);
+    }
+    const float chunkRms =
+        std::max(1.0e-6F, static_cast<float>(std::sqrt(chunkSq / std::max<uint64_t>(1, validCount * hidden))));
+
+    float maxLogit = -std::numeric_limits<float>::infinity();
+    for (uint32_t s = 0; s < startSlot; ++s) {
+      logits[s] = -std::numeric_limits<float>::infinity();
+    }
+    for (uint32_t s = startSlot; s < chunkSize; ++s) {
+      float score = weights[s];
+      if (!input.salience.empty()) {
+        const float *row = chunkRows.data() + uint64_t{s} * hidden;
+        double dot = 0.0;
+        for (uint32_t j = 0; j < hidden; ++j)
+          dot += double(row[j]) * double(input.salience[j]);
+        score += static_cast<float>(dot) * (invSqrtH / chunkRms);
+      }
+      logits[s] = score;
+      maxLogit = std::max(maxLogit, score);
+    }
+
+    std::fill(mean.begin(), mean.end(), 0.0F);
+    double weightSum = 0.0;
+    for (uint32_t s = startSlot; s < chunkSize; ++s) {
+      const float w = std::exp(logits[s] - maxLogit);
+      weightSum += double(w);
+      const float *row = chunkRows.data() + uint64_t{s} * hidden;
+      for (uint32_t j = 0; j < hidden; ++j)
+        mean[j] += row[j] * w;
+    }
+    const float invWeight = weightSum > 0.0 ? static_cast<float>(1.0 / weightSum) : 0.0F;
+    for (uint32_t j = 0; j < hidden; ++j)
+      mean[j] *= invWeight;
+
+    if (input.mode == 0) {
+      rawMeans[chunkIdx] = mean;
+    } else {
+      uint16_t *meanOut = result.data.data() + uint64_t{chunkIdx} * hidden;
+      for (uint32_t j = 0; j < hidden; ++j)
+        meanOut[j] = roundBfloat16(mean[j]);
+      // 4-way subchunk pooling (padding slots are zero-filled as in F.pad).
+      const uint32_t sub = chunkSize / 4;
+      const float invSub = 1.0F / float(sub);
+      uint16_t *poolOut = result.data.data() + summaryElements + uint64_t{chunkIdx} * 4 * hidden;
+      for (uint32_t g = 0; g < 4; ++g) {
+        std::fill(pooled.begin(), pooled.begin() + hidden, 0.0F);
+        for (uint32_t k = 0; k < sub; ++k) {
+          const uint32_t s = g * sub + k;
+          if (s < startSlot) continue;
+          const float *row = chunkRows.data() + uint64_t{s} * hidden;
+          for (uint32_t j = 0; j < hidden; ++j)
+            pooled[j] += row[j];
+        }
+        uint16_t *gOut = poolOut + uint64_t{g} * hidden;
+        for (uint32_t j = 0; j < hidden; ++j)
+          gOut[j] = roundBfloat16(pooled[j] * invSub);
+      }
+    }
+  };
+
+  size_t cursor = 0;
+  while (cursor < totalTokens) {
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(totalTokens - cursor, batchCap));
+    std::memcpy(tokenBuf.contents(), input.tokens.data() + cursor, uint64_t{count} * sizeof(uint32_t));
+    CommandGraph graph;
+    impl_->targetModel->addEmbedding(graph, tokenBuf, embedBuf, count);
+    static_cast<void>(impl_->backend.submitCommandAsync(graph.command()).wait());
+
+    const auto *src = static_cast<const uint16_t *>(embedBuf.contents());
+    for (uint32_t r = 0; r < count; ++r) {
+      const uint16_t *srcRow = src + uint64_t{r} * hidden;
+      float *dstRow = chunkRows.data() + uint64_t{slotInChunk} * hidden;
+      for (uint32_t j = 0; j < hidden; ++j) {
+        const float v = widenBfloat16(srcRow[j]);
+        dstRow[j] = v;
+        sumSquares += double(v) * double(v);
+      }
+      totalElements += hidden;
+      ++slotInChunk;
+      if (slotInChunk == chunkSize) {
+        const uint32_t startSlot = (currentChunk == 0) ? firstOffset : 0;
+        flushChunk(currentChunk, startSlot);
+        ++currentChunk;
+        slotInChunk = 0;
+      }
+    }
+    cursor += count;
+  }
+
+  result.embeddingRms =
+      std::max(1.0e-6F, static_cast<float>(std::sqrt(sumSquares / std::max<uint64_t>(1, totalElements))));
+
+  if (input.mode == 0) {
+    for (uint32_t c = 0; c < numChunks; ++c) {
+      const auto &vec = rawMeans[c];
+      double sq = 0.0;
+      for (float v : vec) sq += double(v) * double(v);
+      const float vecRms = std::max(1.0e-6F, static_cast<float>(std::sqrt(sq / hidden)));
+      const float scale = result.embeddingRms / vecRms;
+      uint16_t *out = result.data.data() + uint64_t{c} * hidden;
+      for (uint32_t j = 0; j < hidden; ++j)
+        out[j] = roundBfloat16(vec[j] * scale);
+    }
+  }
+  return result;
 }
 
 namespace {

@@ -61,9 +61,46 @@ enum RequestFlag : uint32_t {
   // Never select the model's stop tokens, so generation runs to its output
   // limit. Only unconstrained generation can carry it.
   RequestIgnoreEndOfSequence = 1U << 0,
+  // Prefill-only mode that returns the final prompt row's normalized hidden
+  // state (bf16[hiddenSize]) without running the LM head or sampling.
+  RequestExtractHidden = 1U << 16,
 };
 
-inline constexpr uint32_t kRequestFlagBits = RequestIgnoreEndOfSequence;
+inline constexpr uint32_t kRequestFlagBits =
+    RequestIgnoreEndOfSequence | RequestExtractHidden;
+
+// Continuous latent embeddings that overwrite the token embedding rows at
+// [offset, offset + tokens) before layer 0 (PHOTON hierarchical context).
+struct SoftEmbedSpan final {
+  uint32_t offset = 0;
+  uint32_t tokens = 0;
+
+  [[nodiscard]] bool empty() const noexcept { return tokens == 0; }
+  [[nodiscard]] uint32_t end() const noexcept { return offset + tokens; }
+  bool operator==(const SoftEmbedSpan &) const = default;
+};
+
+// GPU token-embedding lookup and chunk summarization parameters for PHOTON
+// bottom-up compression.
+struct PhotonChunkEmbedInput final {
+  uint32_t chunkSize = 0;
+  // 0: RMS-normalized weighted chunk summaries bf16[numChunks, hiddenSize].
+  // 1: unnormalized weighted means bf16[numChunks, hiddenSize] followed by
+  //    4-way subchunk means bf16[numChunks * 4, hiddenSize] for learned
+  //    low-rank sidecar correction.
+  uint8_t mode = 0;
+  std::span<const uint32_t> tokens{};
+  std::span<const float> chunkWeights{};
+  std::span<const float> salience{};
+};
+
+struct PhotonChunkEmbedResult final {
+  uint32_t hiddenSize = 0;
+  uint32_t numChunks = 0;
+  float embeddingRms = 1.0F;
+  uint8_t mode = 0;
+  std::vector<uint16_t> data{};
+};
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.
@@ -165,6 +202,10 @@ struct ModelRequest final {
   // before it are neither staged nor encoded; their spans still place
   // rotary positions.
   uint32_t restoredTokens = 0;
+  // Optional continuous latent embeddings (bf16[softEmbed.tokens * hiddenSize])
+  // overwriting hidden[0] at [softEmbed.offset, softEmbed.end()).
+  SoftEmbedSpan softEmbed{};
+  std::span<const uint16_t> softEmbeds{};
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
@@ -471,6 +512,9 @@ struct ModelStepResult final {
   // and emits it first. Reported so that the engine can send it to the client
   // now rather than with that cycle.
   std::optional<uint32_t> firstToken{};
+  // Final prompt position's normalized hidden state (bf16[hiddenSize]) for
+  // RequestExtractHidden prefill-only requests.
+  std::vector<uint16_t> finalHidden{};
 
   bool operator==(const ModelStepResult &) const = default;
 };
@@ -1036,6 +1080,15 @@ public:
   [[nodiscard]] virtual std::optional<std::string>
   provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced) = 0;
   virtual void end(uint64_t requestId) = 0;
+  // Target hidden width for continuous latent embedding operations; 0 if unavailable.
+  [[nodiscard]] virtual uint32_t hiddenSize() const noexcept { return 0; }
+  // Extracts token embeddings on the target embedding table and summarizes
+  // chunks for PHOTON bottom-up compression. Must only be called when no
+  // GPU command is in flight.
+  [[nodiscard]] virtual PhotonChunkEmbedResult
+  summarizeTokenChunks(const PhotonChunkEmbedInput &) {
+    throw std::invalid_argument("this model does not support PHOTON chunk embeddings");
+  }
 };
 
 // Adds startup warmup and observability to the model interface.

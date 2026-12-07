@@ -305,6 +305,23 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
+    "--photon": ([(["--photon"], True)], []),
+    "--photon-sidecar": (
+        [(["--photon", "--photon-sidecar=/tmp/sidecar.photon"], "/tmp/sidecar.photon")],
+        [["--photon-sidecar=/tmp/sidecar.photon"]],
+    ),
+    "--photon-chunk": values("--photon-chunk", {"64": 64, "128": 128}, ("many",)),
+    "--photon-prefix": values("--photon-prefix", {"8": 8, "16": 16}, ("many",)),
+    "--photon-tail": values("--photon-tail", {"1024": 1024, "2048": 2048}, ("many",)),
+    "--photon-head-limit": values(
+        "--photon-head-limit", {"2048": 2048, "4096": 4096}, ("many",)
+    ),
+    "--photon-min-tokens": values(
+        "--photon-min-tokens", {"4096": 4096, "8192": 8192}, ("many",)
+    ),
+    "--photon-local-context": values(
+        "--photon-local-context", ACCEPTED_CONTEXTS, REFUSED_CONTEXTS
+    ),
 }
 
 

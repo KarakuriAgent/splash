@@ -24,7 +24,7 @@ NativeRuntime::NativeRuntime(NativeLoopConfig config, engine::Cache &cache,
                              model::Model &model, ByteSink output,
                              protocol::ProtocolLimits limits)
     : config_(std::move(config)), output_(std::move(output)), limits_(limits),
-      parser_(limits_), core_(config_.engine, cache, model, *this) {
+      parser_(limits_), model_(model), core_(config_.engine, cache, model, *this) {
   if (!output_ || !config_.engine.weights ||
       !config_.unixMicros || !config_.monotonicMilliseconds)
     throw std::invalid_argument("the native engine loop lacks a component it needs");
@@ -64,7 +64,8 @@ bool NativeRuntime::receive(std::span<const uint8_t> bytes) {
         if (!handleMaskIssue(std::move(*decoded.issue)))
           return false;
       } else {
-        if (type == protocol::FrameType::Request &&
+        if ((type == protocol::FrameType::Request ||
+             type == protocol::FrameType::PhotonRequest) &&
             telemetry_.contains(decoded.issue->requestId)) {
           decoded.issue->failureClass = protocol::FailureClass::ProtocolFatal;
         }
@@ -92,7 +93,20 @@ bool NativeRuntime::tick() {
   if (closeConnection_ || !engineHealthy_)
     return false;
   try {
-    return core_.tick(config_.monotonicMilliseconds());
+    bool progressed = false;
+    if (!core_.commandInFlight() && !pendingEmbeds_.empty()) {
+      if (!drainPendingEmbeds())
+        return false;
+      progressed = true;
+    }
+    if (core_.tick(config_.monotonicMilliseconds()))
+      progressed = true;
+    if (!core_.commandInFlight() && !pendingEmbeds_.empty()) {
+      if (!drainPendingEmbeds())
+        return false;
+      progressed = true;
+    }
+    return progressed;
   } catch (...) {
     executionFailed(std::current_exception());
   }
@@ -168,6 +182,8 @@ void NativeRuntime::announceReady(const protocol::ReadyEvent &ready) {
 }
 
 std::optional<double> NativeRuntime::millisecondsUntilNextWakeup() const {
+  if (!pendingEmbeds_.empty() && !core_.commandInFlight())
+    return 0.0;
   auto wakeup = core_.nextWakeupMilliseconds();
   if (!wakeup)
     return std::nullopt;
@@ -188,6 +204,8 @@ bool NativeRuntime::handle(protocol::ClientMessage &message) {
           return handleRelease(typed);
         } else if constexpr (std::is_same_v<T, protocol::StopFrame>) {
           return handleStop(typed);
+        } else if constexpr (std::is_same_v<T, protocol::PhotonChunkEmbedRequestFrame>) {
+          return handlePhotonChunkEmbed(typed);
         } else {
           return handleStatus(typed);
         }
@@ -237,6 +255,8 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.flags = request.flags & kRequestFlagBits;
     engineRequest.thinkingBudget = request.thinkingBudget;
     engineRequest.cacheSalt = request.cacheSalt;
+    engineRequest.softEmbed = request.softEmbed;
+    engineRequest.softEmbeds = std::move(request.softEmbeds);
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;
     engineRequest.deadlineMilliseconds =
@@ -303,6 +323,40 @@ bool NativeRuntime::handleStatus(const protocol::StatusRequestFrame &status) {
 bool NativeRuntime::handleRelease(const protocol::ReleaseRequestFrame &release) {
   static_cast<void>(core_.releaseWeights(config_.monotonicMilliseconds()));
   return handleStatus(protocol::StatusRequestFrame{release.correlationId});
+}
+
+bool NativeRuntime::handlePhotonChunkEmbed(
+    protocol::PhotonChunkEmbedRequestFrame &request) {
+  pendingEmbeds_.push_back(std::move(request));
+  if (!core_.commandInFlight())
+    return drainPendingEmbeds();
+  return true;
+}
+
+bool NativeRuntime::drainPendingEmbeds() {
+  while (!pendingEmbeds_.empty() && !core_.commandInFlight() &&
+         !closeConnection_) {
+    protocol::PhotonChunkEmbedRequestFrame req =
+        std::move(pendingEmbeds_.front());
+    pendingEmbeds_.pop_front();
+    try {
+      PhotonChunkEmbedInput input;
+      input.chunkSize = req.chunkSize;
+      input.mode = req.mode;
+      input.tokens = req.tokens;
+      input.chunkWeights = req.chunkWeights;
+      input.salience = req.salience;
+      PhotonChunkEmbedResult result = model_.summarizeTokenChunks(input);
+      if (!send(protocol::PhotonChunkEmbedResponseEvent{
+              req.correlationId, result.hiddenSize, result.numChunks,
+              result.embeddingRms, result.mode, std::move(result.data)})) {
+        return false;
+      }
+    } catch (const std::invalid_argument &error) {
+      requestError(req.correlationId, "invalid_request", error.what());
+    }
+  }
+  return !closeConnection_;
 }
 
 bool NativeRuntime::handleMaskIssue(protocol::ProtocolIssue issue) {
@@ -461,6 +515,13 @@ void NativeRuntime::tokens(uint64_t requestId,
   telemetry.lastTokenMilliseconds = now;
   send(protocol::TokensEvent{
       requestId, offset, std::vector<uint32_t>(values.begin(), values.end())});
+}
+
+void NativeRuntime::hiddenState(uint64_t requestId,
+                                std::span<const uint16_t> hidden) {
+  send(protocol::HiddenStateEvent{
+      requestId, static_cast<uint32_t>(hidden.size()),
+      std::vector<uint16_t>(hidden.begin(), hidden.end())});
 }
 
 void NativeRuntime::maskRequested(const ModelMaskRequest &request) {

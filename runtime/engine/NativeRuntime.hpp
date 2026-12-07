@@ -6,6 +6,7 @@
 #include "engine/RuntimeMetrics.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <optional>
@@ -148,6 +149,8 @@ private:
   bool handleMask(const protocol::MaskResponseFrame &mask);
   bool handleStatus(const protocol::StatusRequestFrame &status);
   bool handleRelease(const protocol::ReleaseRequestFrame &release);
+  bool handlePhotonChunkEmbed(protocol::PhotonChunkEmbedRequestFrame &request);
+  bool drainPendingEmbeds();
   bool handleMaskIssue(protocol::ProtocolIssue issue);
   bool handleIssue(protocol::ProtocolIssue issue);
   void requestError(uint64_t requestId, std::string code, std::string message,
@@ -168,6 +171,7 @@ private:
   void promptProgress(uint64_t requestId, uint32_t processedTokens) override;
   void firstTokenParts(uint64_t requestId, const TtftParts &parts) override;
   void tokens(uint64_t requestId, std::span<const uint32_t> values) override;
+  void hiddenState(uint64_t requestId, std::span<const uint16_t> hidden) override;
   void maskRequested(const ModelMaskRequest &request) override;
   void completed(uint64_t requestId, EngineFinishReason reason, bool bounded,
                  uint32_t promptTokens, uint32_t completionTokens,
@@ -186,9 +190,11 @@ private:
   StatusProvider statusProvider_;
   protocol::ProtocolLimits limits_;
   protocol::FrameParser parser_;
+  model::Model &model_;
   // Before core_, which reports to it through this loop's EngineEventSink.
   RuntimeMetrics metrics_;
   engine::Engine core_;
+  std::deque<protocol::PhotonChunkEmbedRequestFrame> pendingEmbeds_;
   std::unordered_map<uint64_t, RequestTelemetry> telemetry_;
   std::unordered_map<uint64_t, PendingMask> pendingMasks_;
   uint64_t nextMaskRequestId_ = 1;

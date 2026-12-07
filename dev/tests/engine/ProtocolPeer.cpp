@@ -154,6 +154,22 @@ FrameType write(Writer &out, const StopFrame &stop) {
   return FrameType::Stop;
 }
 
+FrameType write(Writer &out, const PhotonChunkEmbedRequestFrame &request) {
+  out.u64(request.correlationId);
+  out.u32(request.chunkSize);
+  out.u8(request.mode);
+  out.u32(static_cast<uint32_t>(request.tokens.size()));
+  out.u32(static_cast<uint32_t>(request.chunkWeights.size()));
+  out.u32(static_cast<uint32_t>(request.salience.size()));
+  for (uint32_t token : request.tokens)
+    out.u32(token);
+  for (float value : request.chunkWeights)
+    out.f32(value);
+  for (float value : request.salience)
+    out.f32(value);
+  return FrameType::PhotonChunkEmbedRequest;
+}
+
 struct Header {
   FrameType type;
   uint64_t payloadBytes;
@@ -270,6 +286,30 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     WarmingEvent event;
     event.stepsDone = in.u32();
     event.steps = in.u32();
+    return event;
+  }
+  case FrameType::PhotonChunkEmbedResponse: {
+    PhotonChunkEmbedResponseEvent event;
+    event.correlationId = in.u64();
+    event.hiddenSize = in.u32();
+    event.numChunks = in.u32();
+    event.embeddingRms = std::bit_cast<float>(in.u32());
+    event.mode = in.u8();
+    const uint32_t count = in.u32();
+    event.data.resize(count);
+    const auto raw = in.bytes(uint64_t{count} * sizeof(uint16_t));
+    if (!raw.empty())
+      std::memcpy(event.data.data(), raw.data(), raw.size());
+    return event;
+  }
+  case FrameType::HiddenState: {
+    HiddenStateEvent event;
+    event.requestId = in.u64();
+    event.hiddenSize = in.u32();
+    event.data.resize(event.hiddenSize);
+    const auto raw = in.bytes(uint64_t{event.hiddenSize} * sizeof(uint16_t));
+    if (!raw.empty())
+      std::memcpy(event.data.data(), raw.data(), raw.size());
     return event;
   }
   default:

@@ -115,6 +115,11 @@ void Engine::submit(EngineRequest value) {
                   outOfVocabulary)) {
     throw std::invalid_argument("score token is out of vocabulary");
   }
+  if (!value.softEmbed.empty() &&
+      uint64_t{value.softEmbed.offset} + value.softEmbed.tokens >
+          value.prompt.size()) {
+    throw std::invalid_argument("soft embedding span exceeds prompt");
+  }
   if (value.thinkingBudget) {
     if (const char *reason = value.thinkingBudget->unusable())
       throw std::invalid_argument(reason);
@@ -2024,8 +2029,10 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     const uint64_t completionTokens =
         active.exactTokens.size() - active.promptTokens;
     const bool scoring = !active.request.scoreTokens.empty();
-    if (scoring && !result.outputTokens.empty()) {
-      throw std::logic_error("score request produced output tokens");
+    const bool extractHidden = (active.request.flags & RequestExtractHidden) != 0;
+    const bool prefillOnly = scoring || extractHidden;
+    if (prefillOnly && !result.outputTokens.empty()) {
+      throw std::logic_error("prefill-only request produced output tokens");
     }
     if (!result.scoreLogits.empty()) {
       if (!scoring ||
@@ -2034,18 +2041,24 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       }
       active.scoreLogits = result.scoreLogits;
     }
-    // Score requests carry maxNewTokens == 0; only the model's finished flag
-    // on the final prompt chunk completes them. A request whose output the
+    if (!result.finalHidden.empty()) {
+      if (!extractHidden) {
+        throw std::logic_error("model returned unexpected final hidden state");
+      }
+      active.finalHidden = result.finalHidden;
+    }
+    // Prefill-only requests carry maxNewTokens == 0; only the model's finished
+    // flag on the final prompt chunk completes them. A request whose output the
     // SSD cache's quota or memory bounded ends at that bound.
     const bool complete =
-        result.finished || (!scoring && completionTokens >= active.outputLimit);
+        result.finished || (!prefillOnly && completionTokens >= active.outputLimit);
     const bool boundEnd = complete && !result.finished && active.outputLimit < active.request.maxNewTokens;
     counters_.spill.lengthEnds += boundEnd;
     counters_.spill.convertedLengthEnds += boundEnd && active.converted;
-    if (scoring && complete &&
+    if (prefillOnly && complete &&
         item.promptOffset + result.consumedPromptTokens !=
             active.promptTokens) {
-      throw std::logic_error("score request finished before the prompt ended");
+      throw std::logic_error("prefill-only request finished before the prompt ended");
     }
     if (result.outputTokensWithoutKv && !complete) {
       throw std::logic_error("model emitted an uncommitted token and continued");
@@ -2089,6 +2102,9 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     if (active.pendingEnd) {
       settle(active, *std::exchange(active.pendingEnd, std::nullopt));
     } else if (schedulerResults[index].finished) {
+      if (!active.finalHidden.empty()) {
+        events_.hiddenState(active.request.id, active.finalHidden);
+      }
       finish(active, result.finished ? EngineFinishReason::Stop
                                      : EngineFinishReason::Length,
              active.scoreLogits);

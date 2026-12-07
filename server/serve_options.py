@@ -1077,6 +1077,91 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--idle-sleep", text=_spelled("allow")),
     ),
+    ServeOption(
+        "--photon",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="enable PHOTON hierarchical context compression to keep local KV "
+            "bounded and allow more concurrent long-context requests",
+        ),
+    ),
+    ServeOption(
+        "--photon-sidecar",
+        "requests",
+        dict(
+            default=None,
+            metavar="PATH",
+            help="optional learned PHOTON sidecar GGUF or .photon container "
+            "(default: training-free pooling and conditioning)",
+        ),
+    ),
+    ServeOption(
+        "--photon-chunk",
+        "requests",
+        dict(
+            type=int,
+            default=64,
+            metavar="TOKENS",
+            help="tokens per PHOTON bottom-up compression chunk (default: 64)",
+        ),
+    ),
+    ServeOption(
+        "--photon-prefix",
+        "requests",
+        dict(
+            type=int,
+            default=8,
+            metavar="TOKENS",
+            help="soft latent prefix tokens injected into the local decoder "
+            "(default: 8)",
+        ),
+    ),
+    ServeOption(
+        "--photon-tail",
+        "requests",
+        dict(
+            type=int,
+            default=1024,
+            metavar="TOKENS",
+            help="recent prompt tokens kept uncompressed at full resolution "
+            "(default: 1024)",
+        ),
+    ),
+    ServeOption(
+        "--photon-head-limit",
+        "requests",
+        dict(
+            type=int,
+            default=2048,
+            metavar="TOKENS",
+            help="maximum leading system/tool prompt tokens kept uncompressed "
+            "(default: 2048)",
+        ),
+    ),
+    ServeOption(
+        "--photon-min-tokens",
+        "requests",
+        dict(
+            type=int,
+            default=4096,
+            metavar="TOKENS",
+            help="prompt length above which PHOTON compression activates "
+            "(default: 4096)",
+        ),
+    ),
+    ServeOption(
+        "--photon-local-context",
+        "requests",
+        dict(
+            type=parse_max_context,
+            default=32768,
+            metavar="TOKENS",
+            help="bounded native KV context window when --photon is enabled, "
+            "freeing RAM for higher concurrency (default: 32K)",
+        ),
+    ),
 )
 
 
@@ -1131,6 +1216,18 @@ def check_serve_arguments(parser, args):
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
         )
+    if args.photon_chunk < 4 or args.photon_chunk > 2048:
+        parser.error("--photon-chunk must be between 4 and 2048")
+    if args.photon_prefix < 1 or args.photon_prefix > 32:
+        parser.error("--photon-prefix must be between 1 and 32")
+    if args.photon_tail < 64:
+        parser.error("--photon-tail must be at least 64")
+    if args.photon_head_limit < 0:
+        parser.error("--photon-head-limit must be non-negative")
+    if args.photon_min_tokens < 256:
+        parser.error("--photon-min-tokens must be at least 256")
+    if args.photon_sidecar is not None and not args.photon:
+        parser.error("--photon-sidecar requires --photon")
 
 
 def serve_argv(args):
@@ -1163,6 +1260,12 @@ def engine_argv(args):
             positional[engine.at] = engine.text(value)
         else:
             flags.extend((engine.at, engine.text(value)))
+    if getattr(args, "photon", False):
+        local_ctx = getattr(args, "photon_local_context", None)
+        if local_ctx is not None and (
+            args.max_context is None or args.max_context > local_ctx
+        ):
+            positional[0] = str(local_ctx)
     return [positional[position] for position in sorted(positional)] + flags
 
 

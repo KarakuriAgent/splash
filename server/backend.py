@@ -1,6 +1,7 @@
 """Native request submission, cancellation, recovery and completion ownership."""
 
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import functools
 import math
@@ -12,7 +13,7 @@ from dataclasses import dataclass, field, replace
 
 from tokenizers.decoders import DecodeStream
 
-from . import json_codec, supervision
+from . import json_codec, photon, supervision
 from . import protocol as wire
 from . import runtime as engine_runtime
 from .chat_format import ChatFormat
@@ -509,6 +510,9 @@ class _JobState:
     # as the reader takes them (_call_event), before the grammar or the
     # streamer does, either of which may fail or wait.
     output_began: bool = False
+    # PHOTON compression metadata for this request, when compressed.
+    photon_original_prompt_tokens: int = 0
+    photon_coarse_ms: float = 0.0
 
     def detach(self):
         self.detached = True
@@ -556,7 +560,15 @@ class NativeBackend:
         wire.FinishReason.CANCELLED: "cancelled",
     }
 
-    def __init__(self, runtime, tokenizer, request_logger, thinking_end=None):
+    def __init__(
+        self,
+        runtime,
+        tokenizer,
+        request_logger,
+        thinking_end=None,
+        photon_config=None,
+        logical_context_limit=None,
+    ):
         self.runtime = runtime
         self.tokenizer = tokenizer
         self.request_logger = request_logger
@@ -564,6 +576,18 @@ class NativeBackend:
         # (thinking_end_tokens); None for the close of thinking alone, in
         # each job's chat format.
         self.thinking_end = thinking_end
+        self.photon_config = photon_config
+        self.photon = (
+            photon.PhotonHierarchy(photon_config)
+            if photon_config is not None and photon_config.enabled
+            else None
+        )
+        self.logical_context_limit = logical_context_limit
+        self._photon_executor = (
+            ThreadPoolExecutor(max_workers=8, thread_name_prefix="splash-photon")
+            if self.photon is not None
+            else None
+        )
         self.active = {}
         # Admitted requests whose engine failed before their first token,
         # waiting under self.lock for the relaunch that resubmits them, by
@@ -1121,6 +1145,157 @@ class NativeBackend:
 
         return provide
 
+    def logical_max_context(self):
+        """Maximum logical prompt+output context accepted by the frontend.
+
+        When PHOTON is enabled, the native engine keeps a compact local KV
+        window (allowing higher concurrency), while accepting long prompts up
+        to the logical context limit and compressing archived history.
+        """
+        native = self.runtime.capabilities.max_context_tokens
+        if self.photon is None:
+            return native
+        limit = self.logical_context_limit or min(
+            wire.MAX_PROMPT_TOKENS, native * self.photon.chunk_size
+        )
+        return max(native, limit)
+
+    def _photon_placeholder_token(self):
+        eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(eos, list) and eos:
+            eos = eos[0]
+        return int(eos) if isinstance(eos, int) and eos >= 0 else 0
+
+    def _build_photon_request(self, job, state):
+        """Run PHOTON bottom-up summarization + coarse hidden pass and return
+        the bounded local GenerationRequest, or None if compression is skipped."""
+        assert self.photon is not None and self.photon_config is not None
+        caps = self.runtime.capabilities
+        if caps is None:
+            return None
+        native_ctx = caps.max_context_tokens
+        partition = photon.partition_prompt(
+            tuple(job.prompt_tokens),
+            job.head_tokens,
+            job.generation_prompt_tokens,
+            self.photon_config,
+            native_ctx,
+            min(job.max_new_tokens, max(1, native_ctx // 4)),
+            chunk_size=self.photon.chunk_size,
+            prefix_tokens=self.photon.prefix_tokens,
+        )
+        if partition is None:
+            return None
+
+        t0 = time.monotonic()
+        placeholder = self._photon_placeholder_token()
+        cache_key = self.photon.cache_key(partition.archive)
+        cached = self.photon.cache_get(cache_key)
+        if cached is not None:
+            parent_bf16, hidden_size, embedding_rms = cached
+        else:
+            remaining = max(1.0, job.deadline - time.monotonic()) if math.isfinite(job.deadline) else 120.0
+            embed_resp = self.runtime.embed_chunks(
+                partition.archive,
+                self.photon.chunk_size,
+                mode=self.photon.embed_mode,
+                chunk_weights=self.photon.chunk_weights,
+                salience=self.photon.salience,
+                timeout=remaining,
+            )
+            if job.cancelled.is_set():
+                return None
+            coarse_embeds = self.photon.summarize(
+                embed_resp.data,
+                embed_resp.hidden_size,
+                embed_resp.num_chunks,
+                embed_resp.embedding_rms,
+            )
+            coarse_prompt = (placeholder,) * embed_resp.num_chunks
+            coarse_salt = photon.mix_cache_salt(0, coarse_embeds)
+            coarse_frame = wire.RequestFrame(
+                request_id=0,
+                priority=job.priority,
+                absolute_deadline_unix_micros=0,
+                remaining_deadline_micros=0,
+                logical_max_output_tokens=0,
+                prompt_tokens=coarse_prompt,
+                sampling=wire.SamplingParameters(),
+                seed=0,
+                constraint=wire.ConstraintMode.NONE,
+                image_spans=(),
+                image_pixels=b"",
+                score_tokens=(),
+                generation_prompt_tokens=0,
+                flags=wire.RequestFlag.EXTRACT_HIDDEN,
+                cache_salt=coarse_salt,
+                thinking_budget=None,
+                head_tokens=0,
+                soft_embed_offset=0,
+                soft_embed_tokens=embed_resp.num_chunks,
+                soft_embeds=coarse_embeds,
+            )
+            coarse_req = engine_runtime.GenerationRequest(
+                coarse_frame,
+                job.deadline,
+                None,
+                wire.request_fingerprint(coarse_frame),
+            )
+            coarse_call = self.runtime.submit(coarse_req)
+            remaining = max(1.0, job.deadline - time.monotonic()) if math.isfinite(job.deadline) else 120.0
+            coarse_call.result(timeout=remaining)
+            hidden_ev = coarse_call.hidden_state
+            if hidden_ev is None:
+                raise RuntimeError("PHOTON coarse pass completed without hidden state")
+            parent_bf16 = hidden_ev.data
+            hidden_size = hidden_ev.hidden_size
+            embedding_rms = embed_resp.embedding_rms
+            self.photon.cache_put(cache_key, parent_bf16, hidden_size, embedding_rms)
+
+        prefix_embeds = self.photon.condition(parent_bf16, hidden_size, embedding_rms)
+        local_prompt = (
+            partition.head
+            + (placeholder,) * self.photon.prefix_tokens
+            + partition.tail
+        )
+        local_max_out = max(1, min(job.max_new_tokens, native_ctx - len(local_prompt)))
+        constraint = (
+            wire.ConstraintMode.TOKEN_MASK
+            if job.constraint is not None
+            else wire.ConstraintMode.NONE
+        )
+        local_salt = photon.mix_cache_salt(job.cache_salt, prefix_embeds)
+        state.photon_original_prompt_tokens = len(job.prompt_tokens)
+        state.photon_coarse_ms = (time.monotonic() - t0) * 1000.0
+        frame = wire.RequestFrame(
+            request_id=0,
+            priority=job.priority,
+            absolute_deadline_unix_micros=0,
+            remaining_deadline_micros=0,
+            logical_max_output_tokens=local_max_out,
+            prompt_tokens=local_prompt,
+            sampling=job.sampling,
+            seed=job.seed,
+            constraint=constraint,
+            image_spans=(),
+            image_pixels=b"",
+            score_tokens=(),
+            generation_prompt_tokens=partition.generation_prompt_tokens,
+            flags=job.flags,
+            cache_salt=local_salt,
+            thinking_budget=self._thinking_budget(job),
+            head_tokens=min(len(partition.head), len(local_prompt) - 1),
+            soft_embed_offset=len(partition.head),
+            soft_embed_tokens=self.photon.prefix_tokens,
+            soft_embeds=prefix_embeds,
+        )
+        return engine_runtime.GenerationRequest(
+            frame,
+            job.deadline,
+            self._mask_provider(job),
+            wire.request_fingerprint(frame),
+        )
+
     def _generation_request(self, job):
         constraint = (
             wire.ConstraintMode.TOKEN_MASK
@@ -1237,6 +1412,59 @@ class NativeBackend:
             () if job.chat_format is None else job.chat_format.tags,
         )
         state = _JobState(job, streamer)
+        use_photon = (
+            self.photon is not None
+            and self._photon_executor is not None
+            and not job.image_spans
+            and not job.score_tokens
+        )
+        if use_photon:
+            caps = self.runtime.capabilities
+            native_ctx = caps.max_context_tokens if caps is not None else 0
+            should_compress = native_ctx > 0 and (
+                len(job.prompt_tokens) > self.photon_config.min_prompt_tokens
+                or len(job.prompt_tokens) + job.max_new_tokens > native_ctx
+            )
+            if should_compress:
+                with self.lock:
+                    if self.closing or self.draining:
+                        refusal = self._closed_error_locked()
+                    else:
+                        refusal = None
+                        self.active[job.request_id] = state
+                if refusal is not None:
+                    self._refuse(state, refusal)
+                    return
+
+                def run_photon():
+                    try:
+                        if job.cancelled.is_set():
+                            with self.lock:
+                                self._detach_locked(state)
+                            self._refuse(
+                                state, APIError(499, "request cancelled", "cancelled")
+                            )
+                            return
+                        req = self._build_photon_request(job, state)
+                        if req is None:
+                            if job.cancelled.is_set():
+                                with self.lock:
+                                    self._detach_locked(state)
+                                self._refuse(
+                                    state,
+                                    APIError(499, "request cancelled", "cancelled"),
+                                )
+                                return
+                            req = self._generation_request(job)
+                        self._admit(state, req)
+                    except Exception as error:
+                        with self.lock:
+                            self._detach_locked(state)
+                        self._refuse(state, self._api_error(error))
+
+                self._photon_executor.submit(run_photon)
+                return
+
         request = self._generation_request(job)
         try:
             self._admit(state, request)
@@ -1524,22 +1752,28 @@ class NativeBackend:
                 job.chat_format, job.thinking, job.may_call_tools
             )
             stop_sequence = state.streamer.stop_sequence
+            prompt_tokens = (
+                state.photon_original_prompt_tokens
+                if state.photon_original_prompt_tokens
+                else done.prompt_tokens
+            )
+            coarse_ms = state.photon_coarse_ms
             result = NativeResult(
                 reason=(
                     "stop"
                     if stop_sequence is not None
                     else self._FINISH_NAMES[done.reason]
                 ),
-                prompt_tokens=done.prompt_tokens,
+                prompt_tokens=prompt_tokens,
                 completion_tokens=(
                     len(state.streamer.token_ids)
                     if stop_sequence is not None
                     else done.completion_tokens
                 ),
                 option_logits=done.option_logits,
-                start_to_first_token_ms=done.prefill_micros / 1000.0,
+                start_to_first_token_ms=done.prefill_micros / 1000.0 + coarse_ms,
                 first_token_to_done_ms=done.decode_micros / 1000.0,
-                request_wall_ms=done.wall_micros / 1000.0,
+                request_wall_ms=done.wall_micros / 1000.0 + coarse_ms,
                 prefill_tokens=max(0, done.prompt_tokens - job.cache.matched_tokens),
                 cache=replace(job.cache, deduplicated_tokens=done.deduplicated_tokens),
                 stop_sequence=stop_sequence,
@@ -1795,3 +2029,5 @@ class NativeBackend:
                 state.job.events.put(("error", error))
             self.terminals.put(None)
             self.finalizer.join()
+            if self._photon_executor is not None:
+                self._photon_executor.shutdown(wait=False)

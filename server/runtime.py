@@ -234,6 +234,7 @@ class RuntimeCall:
         self._prompt_tokens = len(frame.prompt_tokens)
         self._logical_max = frame.logical_max_output_tokens
         self._score_tokens = len(frame.score_tokens)
+        self._extract_hidden = bool(frame.flags & wire.RequestFlag.EXTRACT_HIDDEN)
         self._return_progress = bool(frame.flags & wire.RequestFlag.RETURN_PROGRESS)
         self.fingerprint = request.fingerprint
         self.mask_provider = request.mask_provider
@@ -242,6 +243,7 @@ class RuntimeCall:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._result: wire.DoneEvent | None = None
+        self._hidden_state: wire.HiddenStateEvent | None = None
         self._error: EngineRuntimeError | None = None
         self._start: wire.StartEvent | None = None
         self._progress: wire.PromptProgressEvent | None = None
@@ -254,6 +256,11 @@ class RuntimeCall:
     @property
     def done(self) -> bool:
         return self._event.is_set()
+
+    @property
+    def hidden_state(self) -> wire.HiddenStateEvent | None:
+        with self._lock:
+            return self._hidden_state
 
     @property
     def end_requested(self) -> bool:
@@ -389,6 +396,18 @@ class RuntimeCall:
             if not self._event.is_set() and self._mask_error is None:
                 self._mask_error = error
 
+    def _record_hidden_state(self, event: wire.HiddenStateEvent) -> str | None:
+        with self._lock:
+            if not self._extract_hidden:
+                return "unsolicited hidden state event"
+            if self._event.is_set() or self._start is None:
+                return "hidden state event outside active request"
+            if self._hidden_state is not None:
+                return "duplicate hidden state event"
+            self._hidden_state = event
+        self._emit(event)
+        return None
+
     def _check_done(self, done: wire.DoneEvent) -> wire.DoneEvent:
         with self._lock:
             prompt_tokens = self._prompt_tokens
@@ -491,6 +510,13 @@ class _StatusWaiter:
 
 
 @dataclass(slots=True)
+class _EmbedWaiter:
+    event: threading.Event = field(default_factory=threading.Event)
+    result: wire.PhotonChunkEmbedResponseEvent | None = None
+    error: EngineRuntimeError | None = None
+
+
+@dataclass(slots=True)
 class _StartupAttempt:
     deadline: float
     event: threading.Event = field(default_factory=threading.Event)
@@ -576,11 +602,14 @@ class MultiplexedRuntime:
         self._generation_failed = threading.Event()
         self._pending: dict[int, RuntimeCall] = {}
         self._status_waiters: dict[int, _StatusWaiter] = {}
+        self._embed_waiters: dict[int, _EmbedWaiter] = {}
         self._liveness_timer: threading.Timer | None = None
         self._last_status_id = 0
+        self._last_embed_id = 0
         self._last_status: wire.StatusJsonEvent | None = None
         self._request_ids = itertools.count(1)
         self._status_ids = itertools.count(1)
+        self._embed_ids = itertools.count(1)
         self._crash_trace = CrashTraceRing(
             self._command, enabled=os.environ.get("SPLASH_CRASH_TRACE") == "1"
         )
@@ -821,6 +850,54 @@ class MultiplexedRuntime:
                         ),
                     )
                 raise TimeoutError("native status response timed out")
+        if waiter.error:
+            raise waiter.error.restate()
+        assert waiter.result is not None
+        return waiter.result
+
+    def embed_chunks(
+        self,
+        tokens: tuple[int, ...],
+        chunk_size: int,
+        *,
+        mode: int = 0,
+        chunk_weights: tuple[float, ...] = (),
+        salience: tuple[float, ...] = (),
+        timeout: float = 60.0,
+    ) -> wire.PhotonChunkEmbedResponseEvent:
+        """Compute GPU token embeddings and summarize chunks for PHOTON."""
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("embed timeout must be positive")
+        deadline = time.monotonic() + timeout
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeClosed("runtime is closed")
+            generation = self._generation
+            self._require_generation_ready_locked(generation)
+            correlation_id = next(self._embed_ids)
+            self._last_embed_id = correlation_id
+            waiter = _EmbedWaiter()
+            self._embed_waiters[correlation_id] = waiter
+        try:
+            encoded = wire.serialize_message(
+                wire.PhotonChunkEmbedRequestFrame(
+                    correlation_id=correlation_id,
+                    chunk_size=chunk_size,
+                    mode=mode,
+                    tokens=tokens,
+                    chunk_weights=chunk_weights,
+                    salience=salience,
+                )
+            )
+            self._write_bytes(encoded, generation, deadline=deadline)
+        except BaseException:
+            with self._state_lock:
+                self._embed_waiters.pop(correlation_id, None)
+            raise
+        if not waiter.event.wait(max(0.0, deadline - time.monotonic())):
+            with self._state_lock:
+                self._embed_waiters.pop(correlation_id, None)
+            raise TimeoutError("native photon chunk embed response timed out")
         if waiter.error:
             raise waiter.error.restate()
         assert waiter.result is not None
@@ -1388,6 +1465,9 @@ class MultiplexedRuntime:
         if isinstance(message, wire.StatusJsonEvent):
             self._dispatch_status(message)
             return
+        if isinstance(message, wire.PhotonChunkEmbedResponseEvent):
+            self._dispatch_embed(message)
+            return
         if isinstance(message, wire.ErrorEvent):
             self._dispatch_error(generation, message)
             return
@@ -1399,6 +1479,11 @@ class MultiplexedRuntime:
         if isinstance(message, wire.PromptProgressEvent):
             call = self._require_call(generation, message.request_id)
             if issue := call._record_progress(message):
+                raise ProtocolFatal(issue)
+            return
+        if isinstance(message, wire.HiddenStateEvent):
+            call = self._require_call(generation, message.request_id)
+            if issue := call._record_hidden_state(message):
                 raise ProtocolFatal(issue)
             return
         if isinstance(message, wire.TokensEvent):
@@ -1437,6 +1522,24 @@ class MultiplexedRuntime:
 
     def _dispatch_error(self, generation: int, event: wire.ErrorEvent) -> None:
         if event.failure_class is wire.FailureClass.REQUEST_ERROR:
+            with self._state_lock:
+                embed_waiter = (
+                    None
+                    if event.request_id in self._pending
+                    else self._embed_waiters.pop(event.request_id, None)
+                )
+            if embed_waiter is not None:
+                embed_waiter.error = RequestFailed(
+                    event.request_id,
+                    event.code,
+                    event.message,
+                    retryable=event.retryable,
+                    retry_after_seconds=event.retry_after_seconds,
+                    capacity_limit=event.capacity_limit,
+                    fits_tokens=event.fits_tokens,
+                )
+                embed_waiter.event.set()
+                return
             call = self._require_call(generation, event.request_id)
             self._finish_call(
                 call,
@@ -1467,6 +1570,19 @@ class MultiplexedRuntime:
                     return
                 raise ProtocolFatal(
                     f"native status references unknown correlation "
+                    f"{event.correlation_id}"
+                )
+            waiter.result = event
+            waiter.event.set()
+
+    def _dispatch_embed(self, event: wire.PhotonChunkEmbedResponseEvent) -> None:
+        with self._state_lock:
+            waiter = self._embed_waiters.pop(event.correlation_id, None)
+            if waiter is None:
+                if 0 < event.correlation_id <= self._last_embed_id:
+                    return
+                raise ProtocolFatal(
+                    f"native photon embed references unknown correlation "
                     f"{event.correlation_id}"
                 )
             waiter.result = event
@@ -1584,6 +1700,11 @@ class MultiplexedRuntime:
             waiters = tuple(self._status_waiters.values())
             self._status_waiters.clear()
             for waiter in waiters:
+                waiter.error = failure
+                waiter.event.set()
+            embed_waiters = tuple(self._embed_waiters.values())
+            self._embed_waiters.clear()
+            for waiter in embed_waiters:
                 waiter.error = failure
                 waiter.event.set()
             last_status = self._last_status.json if self._last_status else None

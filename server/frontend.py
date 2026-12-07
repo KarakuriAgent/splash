@@ -220,9 +220,15 @@ class Frontend:
         self.chat_templates = chat_templates
         # The served family's: how its output reasons and calls tools.
         self.chat_format = chat_format
-        # Sized by the first engine's context, which every relaunch asks for.
+        # Sized by the first engine's context, which every relaunch asks for
+        # (or the logical PHOTON context when hierarchical compression is on).
+        logical_context = (
+            backend.logical_max_context()
+            if hasattr(backend, "logical_max_context")
+            else served.max_context_tokens
+        )
         self.prompt_tokenizer = PromptTokenizer(
-            tokenizer, chat_format.message_boundary, served.max_context_tokens
+            tokenizer, chat_format.message_boundary, logical_context
         )
         # The tokens of each of its turn openings, where a prompt's head ends.
         self.turn_openings = tuple(
@@ -302,6 +308,8 @@ class Frontend:
     def max_context(self):
         """The context the latest engine serves: a relaunch whose plan holds
         less serves that, until a later one regains the first's."""
+        if hasattr(self.backend, "logical_max_context"):
+            return self.backend.logical_max_context()
         return self.backend.runtime.capabilities.max_context_tokens
 
     @property
@@ -340,6 +348,17 @@ class Frontend:
         status = self.backend.status()
         # The app shows the context the server serves now.
         status["capabilities"] = {"max_context_tokens": self.max_context}
+        if getattr(self.backend, "photon", None) is not None:
+            native_ctx = self.backend.runtime.capabilities.max_context_tokens
+            status["maximum_context_tokens"] = self.max_context
+            status["photon"] = {
+                "enabled": True,
+                "mode": "sidecar" if self.backend.photon.learned else "training-free",
+                "chunk_size": self.backend.photon.chunk_size,
+                "prefix_tokens": self.backend.photon.prefix_tokens,
+                "local_context_tokens": native_ctx,
+                "logical_context_tokens": self.max_context,
+            }
         status["vision"] = self.vision
         status["input_modalities"] = self.input_modalities
         status["reasoning_switch"] = self.reasoning_switch

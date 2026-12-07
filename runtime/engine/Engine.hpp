@@ -572,6 +572,7 @@ private:
     bool replaying = false;
     // Captured once the final prompt chunk completes; emitted with Done.
     std::vector<float> scoreLogits;
+    std::vector<uint16_t> finalHidden;
     // The tokens a restore that failed would have resumed from, until the
     // start that follows reports it (ReuseEnd::DiskReadFailed); and the
     // final lookup's restored KV that only the SSD cache held.

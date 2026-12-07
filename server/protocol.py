@@ -77,6 +77,11 @@ _STATUS_JSON = struct.Struct("<Q")
 _START_FAILED = struct.Struct("<BBQQII")
 # Steps done, steps.
 _WARMING = struct.Struct("<II")
+# PHOTON extensions (separate frame types; existing wire layouts unchanged).
+_PHOTON_SOFT_EMBED = struct.Struct("<III")
+_PHOTON_CHUNK_EMBED_REQ = struct.Struct("<QIBIII")
+_PHOTON_CHUNK_EMBED_RESP = struct.Struct("<QIIfBI")
+_HIDDEN_STATE = struct.Struct("<QI")
 
 assert (
     array.array("I").itemsize == 4
@@ -105,6 +110,8 @@ class FrameType(IntEnum):
     STATUS_REQUEST = 0x0004
     RELEASE_REQUEST = 0x0005
     STOP = 0x0006
+    PHOTON_REQUEST = 0x0007
+    PHOTON_CHUNK_EMBED_REQUEST = 0x0008
 
     READY = 0x0100
     START = 0x0101
@@ -116,6 +123,8 @@ class FrameType(IntEnum):
     PROMPT_PROGRESS = 0x0108
     START_FAILED = 0x0109
     WARMING = 0x010A
+    PHOTON_CHUNK_EMBED_RESPONSE = 0x010B
+    HIDDEN_STATE = 0x010C
 
 
 # The frame types the engine sends; the others are the server's.
@@ -131,6 +140,8 @@ _EVENT_TYPES = frozenset(
         FrameType.PROMPT_PROGRESS,
         FrameType.START_FAILED,
         FrameType.WARMING,
+        FrameType.PHOTON_CHUNK_EMBED_RESPONSE,
+        FrameType.HIDDEN_STATE,
     }
 )
 
@@ -215,11 +226,15 @@ class RequestFlag(IntFlag):
     IGNORE_END_OF_SEQUENCE = 1 << 0
     # Report the prompt's progress while it prefills (PromptProgressEvent).
     RETURN_PROGRESS = 1 << 1
+    # Prefill-only mode returning final prompt row's bf16 hidden state.
+    EXTRACT_HIDDEN = 1 << 16
 
 
 # A request with any other bit set is a request error.
 _REQUEST_FLAG_BITS = int(
-    RequestFlag.IGNORE_END_OF_SEQUENCE | RequestFlag.RETURN_PROGRESS
+    RequestFlag.IGNORE_END_OF_SEQUENCE
+    | RequestFlag.RETURN_PROGRESS
+    | RequestFlag.EXTRACT_HIDDEN
 )
 
 
@@ -319,6 +334,37 @@ class RequestFrame:
     # Where the prompt's head (its system prompt and tools) ends; zero
     # without one. It must leave at least one prompt token.
     head_tokens: int = 0
+    # Optional continuous latent embeddings (bf16 bytes, little-endian uint16).
+    soft_embed_offset: int = 0
+    soft_embed_tokens: int = 0
+    soft_embeds: bytes = b""
+
+
+@dataclass(slots=True, frozen=True)
+class PhotonChunkEmbedRequestFrame:
+    correlation_id: int
+    chunk_size: int
+    mode: int
+    tokens: tuple[int, ...]
+    chunk_weights: tuple[float, ...] = ()
+    salience: tuple[float, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class PhotonChunkEmbedResponseEvent:
+    correlation_id: int
+    hidden_size: int
+    num_chunks: int
+    embedding_rms: float
+    mode: int
+    data: bytes  # little-endian uint16 bf16 values
+
+
+@dataclass(slots=True, frozen=True)
+class HiddenStateEvent:
+    request_id: int
+    hidden_size: int
+    data: bytes  # little-endian uint16 bf16 values (hidden_size * 2 bytes)
 
 
 @dataclass(slots=True, frozen=True)
@@ -575,6 +621,7 @@ ClientMessage: TypeAlias = (
     | StatusRequestFrame
     | ReleaseRequestFrame
     | StopFrame
+    | PhotonChunkEmbedRequestFrame
 )
 EngineEvent: TypeAlias = (
     ReadyEvent
@@ -587,6 +634,8 @@ EngineEvent: TypeAlias = (
     | StatusJsonEvent
     | StartFailedEvent
     | WarmingEvent
+    | PhotonChunkEmbedResponseEvent
+    | HiddenStateEvent
 )
 
 
@@ -742,6 +791,13 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
         case FrameType.REQUEST:
             # Image pixels dominate prompt tokens; the frame limit is the bound.
             bounds = (_REQUEST.size, MAX_FRAME_PAYLOAD_BYTES)
+        case FrameType.PHOTON_REQUEST:
+            bounds = (
+                _REQUEST.size + _PHOTON_SOFT_EMBED.size,
+                MAX_FRAME_PAYLOAD_BYTES,
+            )
+        case FrameType.PHOTON_CHUNK_EMBED_REQUEST:
+            bounds = (_PHOTON_CHUNK_EMBED_REQ.size, MAX_FRAME_PAYLOAD_BYTES)
         case FrameType.CANCEL | FrameType.STOP:
             bounds = (_REQUEST_END.size, _REQUEST_END.size)
         case FrameType.MASK_RESPONSE:
@@ -779,6 +835,10 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
             bounds = (_START_FAILED.size, _START_FAILED.size + MAX_ERROR_STRING_BYTES)
         case FrameType.WARMING:
             bounds = (_WARMING.size, _WARMING.size)
+        case FrameType.PHOTON_CHUNK_EMBED_RESPONSE:
+            bounds = (_PHOTON_CHUNK_EMBED_RESP.size, MAX_FRAME_PAYLOAD_BYTES)
+        case FrameType.HIDDEN_STATE:
+            bounds = (_HIDDEN_STATE.size, MAX_FRAME_PAYLOAD_BYTES)
     return bounds[0], min(bounds[1], MAX_FRAME_PAYLOAD_BYTES)
 
 
@@ -876,11 +936,20 @@ def _validated_request(
         output_tokens = _u32(request.logical_max_output_tokens, "logical max output")
         prompt = _words(request.prompt_tokens, "prompt tokens")
         scores = _words(request.score_tokens, "score tokens")
-        if scores:
+        extract_hidden = bool(flags & RequestFlag.EXTRACT_HIDDEN)
+        if scores and extract_hidden:
+            _fail_request(
+                IssueCode.INVALID_ENUM_VALUE,
+                "score requests cannot also extract hidden state",
+                request_id,
+            )
+        if scores or extract_hidden:
             if output_tokens:
                 _fail_request(
                     IssueCode.INVALID_COUNT,
-                    "score requests must not generate output tokens",
+                    "score requests must not generate output tokens"
+                    if scores
+                    else "hidden-extract requests must not generate output tokens",
                     request_id,
                 )
         elif not output_tokens or output_tokens > MAX_LOGICAL_OUTPUT_TOKENS:
@@ -898,8 +967,18 @@ def _validated_request(
             raise ValueError("generation prompt must leave a prompt token")
         if _u32(request.head_tokens, "head tokens") >= len(prompt):
             raise ValueError("head must leave a prompt token")
-        if scores and (request.image_spans or request.image_pixels):
-            raise ValueError("score requests are text-only")
+        soft_offset = _u32(request.soft_embed_offset, "soft embed offset")
+        soft_tokens = _u32(request.soft_embed_tokens, "soft embed tokens")
+        soft_bytes = _bytes(request.soft_embeds, "soft embeds")
+        if soft_tokens:
+            if soft_offset + soft_tokens > len(prompt):
+                raise ValueError("soft embedding span must lie inside the prompt")
+            if not soft_bytes or len(soft_bytes) % (2 * soft_tokens) != 0:
+                raise ValueError("soft embedding payload does not match its token span")
+        elif soft_bytes:
+            raise ValueError("soft embedding payload requires a non-empty span")
+        if (scores or extract_hidden) and (request.image_spans or request.image_pixels):
+            raise ValueError("prefill-only requests are text/latent-only")
         if scores and (
             len(scores) < MIN_SCORE_TOKENS
             or len(scores) > MAX_SCORE_TOKENS
@@ -934,16 +1013,16 @@ def _validated_request(
                 "sampling requires presence and frequency penalties in "
                 "[-2,2] and a positive repetition penalty"
             )
-        if scores and sampling != _NEUTRAL_SAMPLING:
-            raise ValueError("score requests require default greedy sampling")
+        if (scores or extract_hidden) and sampling != _NEUTRAL_SAMPLING:
+            raise ValueError("prefill-only requests require default greedy sampling")
     except (AttributeError, ValueError) as error:
         _fail_request(IssueCode.INVALID_SAMPLING, str(error), request_id)
     thinking = request.thinking_budget
     end = array.array("I")
     if thinking is not None:
         try:
-            if scores:
-                raise ValueError("score requests take no thinking budget")
+            if scores or extract_hidden:
+                raise ValueError("prefill-only requests take no thinking budget")
             _integer(thinking.tokens, 0, _NO_THINKING_BUDGET - 1, "thinking budget")
             end = _words(thinking.end, "thinking end tokens")
             also_ends = _u32(thinking.also_ends, "thinking end token")
@@ -956,15 +1035,15 @@ def _validated_request(
                 raise ValueError("only the last thinking end token may end thinking")
         except (AttributeError, ValueError) as error:
             _fail_request(IssueCode.INVALID_COUNT, str(error), request_id)
-    if scores and constraint is not ConstraintMode.NONE:
+    if (scores or extract_hidden) and constraint is not ConstraintMode.NONE:
         _fail_request(
             IssueCode.INVALID_CONSTRAINT,
-            "score requests do not accept output constraints",
+            "prefill-only requests do not accept output constraints",
             request_id,
         )
     # A grammar decides where constrained output ends.
     if flags & RequestFlag.IGNORE_END_OF_SEQUENCE and (
-        scores or constraint is not ConstraintMode.NONE
+        scores or extract_hidden or constraint is not ConstraintMode.NONE
     ):
         _fail_request(
             IssueCode.INVALID_CONSTRAINT,
@@ -1005,10 +1084,16 @@ def _request_frame(request: RequestFrame) -> bytearray:
     pixels_offset = spans_offset + _IMAGE_SPAN.size * len(request.image_spans)
     scores_offset = pixels_offset + len(request.image_pixels)
     end_offset = scores_offset + 4 * len(scores)
-    payload_bytes = end_offset + 4 * len(end) - FRAME_HEADER_BYTES
-    if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
+    soft_offset = end_offset + 4 * len(end)
+    has_soft = bool(request.soft_embed_tokens)
+    use_photon_frame = has_soft or bool(request.flags & RequestFlag.EXTRACT_HIDDEN)
+    frame_type = FrameType.PHOTON_REQUEST if use_photon_frame else FrameType.REQUEST
+    payload_bytes = soft_offset - FRAME_HEADER_BYTES
+    if use_photon_frame:
+        payload_bytes += _PHOTON_SOFT_EMBED.size + len(request.soft_embeds)
+    if issue := _payload_length_issue(frame_type, payload_bytes):
         _fail_request(issue.code, issue.message, request.request_id)
-    frame = _frame(FrameType.REQUEST, payload_bytes)
+    frame = _frame(frame_type, payload_bytes)
     _REQUEST.pack_into(
         frame,
         FRAME_HEADER_BYTES,
@@ -1056,7 +1141,58 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
         view[pixels_offset:scores_offset] = request.image_pixels
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
-        view[end_offset:] = memoryview(end).cast("B")
+        view[end_offset:soft_offset] = memoryview(end).cast("B")
+        if use_photon_frame:
+            _PHOTON_SOFT_EMBED.pack_into(
+                frame,
+                soft_offset,
+                request.soft_embed_offset,
+                request.soft_embed_tokens,
+                len(request.soft_embeds) // 2,
+            )
+            view[soft_offset + _PHOTON_SOFT_EMBED.size :] = request.soft_embeds
+    return frame
+
+
+def _photon_chunk_embed_frame(request: PhotonChunkEmbedRequestFrame) -> bytearray:
+    try:
+        correlation_id = _u64(request.correlation_id, "photon correlation id")
+        chunk_size = _u32(request.chunk_size, "photon chunk size")
+        mode = _integer(request.mode, 0, 1, "photon embed mode")
+        tokens = _words(request.tokens, "photon embed tokens")
+        weights = array.array("f", request.chunk_weights)
+        salience = array.array("f", request.salience)
+    except ValueError as error:
+        _fail_request(IssueCode.INVALID_COUNT, str(error))
+    payload_bytes = (
+        _PHOTON_CHUNK_EMBED_REQ.size
+        + 4 * (len(tokens) + len(weights) + len(salience))
+    )
+    if issue := _payload_length_issue(
+        FrameType.PHOTON_CHUNK_EMBED_REQUEST, payload_bytes
+    ):
+        raise ProtocolError(issue)
+    frame = _frame(FrameType.PHOTON_CHUNK_EMBED_REQUEST, payload_bytes)
+    _PHOTON_CHUNK_EMBED_REQ.pack_into(
+        frame,
+        FRAME_HEADER_BYTES,
+        correlation_id,
+        chunk_size,
+        mode,
+        len(tokens),
+        len(weights),
+        len(salience),
+    )
+    cursor = FRAME_HEADER_BYTES + _PHOTON_CHUNK_EMBED_REQ.size
+    with memoryview(frame) as view:
+        tok_bytes = memoryview(tokens).cast("B")
+        view[cursor : cursor + len(tok_bytes)] = tok_bytes
+        cursor += len(tok_bytes)
+        w_bytes = memoryview(weights).cast("B")
+        view[cursor : cursor + len(w_bytes)] = w_bytes
+        cursor += len(w_bytes)
+        s_bytes = memoryview(salience).cast("B")
+        view[cursor : cursor + len(s_bytes)] = s_bytes
     return frame
 
 
@@ -1178,6 +1314,8 @@ def serialize_message(message: ClientMessage) -> bytearray:
             return _release_request_frame(message)
         if isinstance(message, StopFrame):
             return _request_end_frame(FrameType.STOP, message.request_id)
+        if isinstance(message, PhotonChunkEmbedRequestFrame):
+            return _photon_chunk_embed_frame(message)
     except MemoryError as error:
         raise ProtocolError(
             _allocation_issue("allocation failed while serializing a client frame")
@@ -1543,6 +1681,29 @@ def _decode_event(frame: Frame) -> EngineEvent:
         if not json:
             _fatal(IssueCode.LIMIT_EXCEEDED, "status JSON is empty")
         return StatusJsonEvent(correlation_id, json)
+    if frame_type is FrameType.PHOTON_CHUNK_EMBED_RESPONSE:
+        correlation_id, hidden_size, num_chunks, rms, mode, u16_count = (
+            _PHOTON_CHUNK_EMBED_RESP.unpack_from(payload)
+        )
+        data = payload[_PHOTON_CHUNK_EMBED_RESP.size :]
+        if len(data) != u16_count * 2 or not hidden_size:
+            _fatal(
+                IssueCode.INVALID_PAYLOAD_LENGTH,
+                "photon chunk embed response length mismatch",
+            )
+        return PhotonChunkEmbedResponseEvent(
+            correlation_id, hidden_size, num_chunks, rms, mode, data
+        )
+    if frame_type is FrameType.HIDDEN_STATE:
+        request_id, hidden_size = _HIDDEN_STATE.unpack_from(payload)
+        data = payload[_HIDDEN_STATE.size :]
+        if not request_id or not hidden_size or len(data) != hidden_size * 2:
+            _fatal(
+                IssueCode.INVALID_PAYLOAD_LENGTH,
+                "hidden state event length mismatch",
+                request_id,
+            )
+        return HiddenStateEvent(request_id, hidden_size, data)
     _fatal(IssueCode.UNKNOWN_FRAME_TYPE, "frame type is not a native protocol event")
 
 

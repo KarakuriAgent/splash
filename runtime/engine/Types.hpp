@@ -91,11 +91,15 @@ struct EngineRequest final {
   // Set only for a request that generates inside a thinking block.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
+  // Optional continuous latent embeddings (PHOTON hierarchical context).
+  SoftEmbedSpan softEmbed{};
+  std::vector<uint16_t> softEmbeds{};
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+            flags,        thinkingBudget ? &*thinkingBudget : nullptr,
+            0,            softEmbed, softEmbeds};
   }
 };
 
@@ -238,6 +242,10 @@ public:
   // counted (TtftPart::Rest is 0).
   virtual void firstTokenParts(uint64_t, const TtftParts &) {}
   virtual void tokens(uint64_t requestId, std::span<const uint32_t> tokens) = 0;
+  virtual void hiddenState(uint64_t requestId, std::span<const uint16_t> hidden) {
+    static_cast<void>(requestId);
+    static_cast<void>(hidden);
+  }
   virtual void maskRequested(const ModelMaskRequest &request) = 0;
   // bounded: a Length end short of the request's maxNewTokens, at a bound
   // of the engine's own (the SSD cache's quota, or the memory a lone lane

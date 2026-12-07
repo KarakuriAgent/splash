@@ -1,0 +1,48 @@
+#!/bin/sh
+# Splash launcher with PHOTON hierarchical context compression enabled.
+# Works standalone (`./splash-photon serve --model ...`) and as an oMLX
+# external engine path (Settings -> Integrations -> External engines).
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$ROOT/.venv/bin/python" ]; then
+    PYTHON="$ROOT/.venv/bin/python"
+elif [ -x "/opt/homebrew/opt/splash/libexec/python/bin/python3" ]; then
+    PYTHON="/opt/homebrew/opt/splash/libexec/python/bin/python3"
+else
+    PYTHON="python3"
+fi
+
+# Share existing Splash model cache/selections if SPLASH_DATA_DIR is unset.
+if [ -z "${SPLASH_DATA_DIR:-}" ]; then
+    export SPLASH_DATA_DIR="$HOME/Library/Application Support/Splash"
+fi
+
+if [ "${1:-}" = "--version" ]; then
+    echo "1.7.7-photon"
+    exit 0
+fi
+
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export SPLASH_PYTHON="$PYTHON"
+export SPLASH_SKIP_BUILD=1
+
+# Auto-enable --photon on `serve` unless the caller explicitly passed --photon
+# or SPLASH_PHOTON=0.
+if [ "${1:-}" = "serve" ] && [ "${SPLASH_PHOTON:-1}" != "0" ]; then
+    shift
+    has_photon=0
+    for arg in "$@"; do
+        case "$arg" in
+            --photon|--photon=*) has_photon=1 ;;
+        esac
+    done
+    if [ "$has_photon" -eq 0 ]; then
+        exec "$PYTHON" -s -u "$ROOT/install/launcher.py" serve --photon "$@"
+    else
+        exec "$PYTHON" -s -u "$ROOT/install/launcher.py" serve "$@"
+    fi
+fi
+
+exec "$PYTHON" -s -u "$ROOT/install/launcher.py" "$@"

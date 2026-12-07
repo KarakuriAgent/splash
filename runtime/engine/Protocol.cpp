@@ -44,6 +44,10 @@ uint64_t forcedWords(const ProtocolLimits &limits) {
   return 2 * (uint64_t{limits.maxSimulationTokens} + 1) * limits.maxSimulationTokens;
 }
 constexpr uint64_t kWarmingFixedBytes = 8;
+constexpr uint64_t kPhotonSoftEmbedHeaderBytes = 12;
+constexpr uint64_t kPhotonChunkEmbedRequestFixedBytes = 25;
+constexpr uint64_t kPhotonChunkEmbedResponseFixedBytes = 25;
+constexpr uint64_t kHiddenStateFixedBytes = 12;
 
 struct PayloadBounds {
   uint64_t minimum = 0;
@@ -86,6 +90,12 @@ std::optional<PayloadBounds> payloadBounds(FrameType type,
   case FrameType::Request:
     // Image pixels dominate prompt tokens; the frame limit is the bound.
     return bounded(kRequestFixedBytes, limits.maxFramePayloadBytes);
+  case FrameType::PhotonRequest:
+    return bounded(kRequestFixedBytes + kPhotonSoftEmbedHeaderBytes,
+                   limits.maxFramePayloadBytes);
+  case FrameType::PhotonChunkEmbedRequest:
+    return bounded(kPhotonChunkEmbedRequestFixedBytes,
+                   limits.maxFramePayloadBytes);
   case FrameType::Cancel:
   case FrameType::Stop:
     return bounded(kRequestEndFixedBytes, kRequestEndFixedBytes);
@@ -134,6 +144,8 @@ validatePayloadLength(FrameType type, uint64_t payloadBytes,
 bool clientFrameType(uint16_t raw, FrameType &type) {
   switch (static_cast<FrameType>(raw)) {
   case FrameType::Request:
+  case FrameType::PhotonRequest:
+  case FrameType::PhotonChunkEmbedRequest:
   case FrameType::Cancel:
   case FrameType::MaskResponse:
   case FrameType::StatusRequest:
@@ -273,6 +285,34 @@ public:
     return true;
   }
 
+  bool u16s(uint32_t count, std::vector<uint16_t> &values) {
+    uint64_t bytes = 0;
+    if (!checkedMultiply(count, sizeof(uint16_t), bytes) ||
+        bytes > remaining()) {
+      return false;
+    }
+    values.resize(count);
+    if (bytes) {
+      std::memcpy(values.data(), bytes_.data() + offset_, static_cast<size_t>(bytes));
+      offset_ += static_cast<size_t>(bytes);
+    }
+    return true;
+  }
+
+  bool f32s(uint32_t count, std::vector<float> &values) {
+    uint64_t bytes = 0;
+    if (!checkedMultiply(count, sizeof(float), bytes) ||
+        bytes > remaining()) {
+      return false;
+    }
+    values.resize(count);
+    for (float &value : values) {
+      if (!f32(value))
+        return false;
+    }
+    return true;
+  }
+
   [[nodiscard]] size_t remaining() const { return bytes_.size() - offset_; }
 
 private:
@@ -316,10 +356,16 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
                    "absolute and remaining deadlines must be non-zero");
   }
   const bool scoring = !request.scoreTokens.empty();
-  if (scoring) {
+  const bool extractHidden = (request.flags & RequestExtractHidden) != 0;
+  if (scoring && extractHidden) {
+    return invalid(IssueCode::InvalidEnumValue,
+                   "score requests cannot also extract hidden state");
+  }
+  if (scoring || extractHidden) {
     if (request.logicalMaxOutputTokens != 0) {
       return invalid(IssueCode::InvalidCount,
-                     "score requests must not produce output tokens");
+                     scoring ? "score requests must not produce output tokens"
+                             : "hidden-extract requests must not produce output tokens");
     }
   } else if (!request.logicalMaxOutputTokens ||
              request.logicalMaxOutputTokens > limits.maxLogicalOutputTokens) {
@@ -345,6 +391,39 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
   }
   if (request.headTokens >= request.promptTokens.size()) {
     return invalid(IssueCode::InvalidCount, "head must leave a prompt token");
+  }
+  if (!request.softEmbed.empty()) {
+    if (uint64_t{request.softEmbed.offset} + request.softEmbed.tokens >
+        request.promptTokens.size()) {
+      return invalid(IssueCode::InvalidCount,
+                     "soft embedding span must lie inside the prompt");
+    }
+    if (request.softEmbeds.empty() ||
+        request.softEmbeds.size() % request.softEmbed.tokens != 0) {
+      return invalid(IssueCode::InvalidCount,
+                     "soft embedding payload does not match its token span");
+    }
+  } else if (!request.softEmbeds.empty()) {
+    return invalid(IssueCode::InvalidCount,
+                   "soft embedding payload requires a non-empty span");
+  }
+  if (extractHidden) {
+    if (!request.imageSpans.empty()) {
+      return invalid(IssueCode::InvalidCount,
+                     "hidden-extract requests are text/latent-only");
+    }
+    if (request.constraint != ConstraintMode::None) {
+      return invalid(IssueCode::InvalidConstraint,
+                     "hidden-extract requests cannot carry a constraint");
+    }
+    if (!request.sampling.isNeutral()) {
+      return invalid(IssueCode::InvalidSampling,
+                     "hidden-extract requests require greedy default sampling");
+    }
+    if (request.thinkingBudget) {
+      return invalid(IssueCode::InvalidCount,
+                     "hidden-extract requests take no thinking budget");
+    }
   }
   if (scoring) {
     if (!request.imageSpans.empty()) {
@@ -395,7 +474,7 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
   }
   // A grammar decides where constrained output ends.
   if ((request.flags & RequestIgnoreEndOfSequence) &&
-      (scoring || request.constraint != ConstraintMode::None)) {
+      (scoring || extractHidden || request.constraint != ConstraintMode::None)) {
     return invalid(IssueCode::InvalidConstraint,
                    "only unconstrained generation can ignore end-of-sequence");
   }
@@ -644,6 +723,64 @@ EncodedEvent encodeWarming(const WarmingEvent &event) {
   return success(writer.take());
 }
 
+EncodedEvent encodePhotonChunkEmbedResponse(
+    const PhotonChunkEmbedResponseEvent &event, const ProtocolLimits &limits) {
+  if (!event.hiddenSize) {
+    return failure<std::vector<uint8_t>>(
+        invalidEvent(IssueCode::InvalidCount, event.correlationId,
+                     "photon chunk embed response requires non-zero hidden size"));
+  }
+  uint64_t dataBytes = 0;
+  uint64_t payloadBytes = 0;
+  if (!checkedMultiply(event.data.size(), sizeof(uint16_t), dataBytes) ||
+      !checkedAdd(kPhotonChunkEmbedResponseFixedBytes, dataBytes, payloadBytes) ||
+      payloadBytes > limits.maxFramePayloadBytes) {
+    return failure<std::vector<uint8_t>>(
+        invalidEvent(IssueCode::LimitExceeded, event.correlationId,
+                     "photon chunk embed response exceeds frame limit"));
+  }
+  Writer writer =
+      frameWriter(FrameType::PhotonChunkEmbedResponse, payloadBytes);
+  writer.u64(event.correlationId);
+  writer.u32(event.hiddenSize);
+  writer.u32(event.numChunks);
+  writer.f32(event.embeddingRms);
+  writer.u8(event.mode);
+  writer.u32(static_cast<uint32_t>(event.data.size()));
+  if (dataBytes) {
+    writer.raw(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(event.data.data()),
+        static_cast<size_t>(dataBytes)));
+  }
+  return success(writer.take());
+}
+
+EncodedEvent encodeHiddenState(const HiddenStateEvent &event,
+                               const ProtocolLimits &limits) {
+  if (!event.requestId || !event.hiddenSize ||
+      event.data.size() != event.hiddenSize) {
+    return failure<std::vector<uint8_t>>(
+        invalidEvent(IssueCode::InvalidCount, event.requestId,
+                     "hidden state event requires matching hidden size and data"));
+  }
+  uint64_t dataBytes = 0;
+  uint64_t payloadBytes = 0;
+  if (!checkedMultiply(event.data.size(), sizeof(uint16_t), dataBytes) ||
+      !checkedAdd(kHiddenStateFixedBytes, dataBytes, payloadBytes) ||
+      payloadBytes > limits.maxFramePayloadBytes) {
+    return failure<std::vector<uint8_t>>(
+        invalidEvent(IssueCode::LimitExceeded, event.requestId,
+                     "hidden state event exceeds frame limit"));
+  }
+  Writer writer = frameWriter(FrameType::HiddenState, payloadBytes);
+  writer.u64(event.requestId);
+  writer.u32(event.hiddenSize);
+  writer.raw(std::span<const uint8_t>(
+      reinterpret_cast<const uint8_t *>(event.data.data()),
+      static_cast<size_t>(dataBytes)));
+  return success(writer.take());
+}
+
 EncodedEvent encodeReady(const ReadyEvent &event) {
   if (auto issue = validateReady(event))
     return failure<std::vector<uint8_t>>(std::move(*issue));
@@ -794,7 +931,8 @@ EncodedEvent encodeStatusJson(const StatusJsonEvent &event,
 }
 
 ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
-                                            const ProtocolLimits &limits) {
+                                            const ProtocolLimits &limits,
+                                            bool withSoftEmbeds = false) {
   Reader reader(payload);
   RequestFrame request;
   uint8_t priority = 0;
@@ -875,14 +1013,33 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   const size_t pixelsOffset = payload.size() - reader.remaining();
   const uint64_t wordBytes =
       (uint64_t{scoreCount} + thinkingEndCount) * sizeof(uint32_t);
-  if (reader.remaining() != pixelBytes + wordBytes ||
-      !reader.skip(pixelBytes) ||
-      !reader.words(scoreCount, request.scoreTokens) ||
-      !reader.words(thinkingEndCount, thinking.end)) {
-    return failure<ClientMessage>(
-        requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
-                     "image pixel, score or thinking end payload does not "
-                     "match its counts"));
+  if (!withSoftEmbeds) {
+    if (reader.remaining() != pixelBytes + wordBytes ||
+        !reader.skip(pixelBytes) ||
+        !reader.words(scoreCount, request.scoreTokens) ||
+        !reader.words(thinkingEndCount, thinking.end)) {
+      return failure<ClientMessage>(
+          requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
+                       "image pixel, score or thinking end payload does not "
+                       "match its counts"));
+    }
+  } else {
+    uint32_t softOffset = 0, softTokens = 0, softU16Count = 0;
+    uint64_t softBytes = 0;
+    if (reader.remaining() < pixelBytes + wordBytes + kPhotonSoftEmbedHeaderBytes ||
+        !reader.skip(pixelBytes) ||
+        !reader.words(scoreCount, request.scoreTokens) ||
+        !reader.words(thinkingEndCount, thinking.end) ||
+        !reader.u32(softOffset) || !reader.u32(softTokens) ||
+        !reader.u32(softU16Count) ||
+        !checkedMultiply(softU16Count, sizeof(uint16_t), softBytes) ||
+        reader.remaining() != softBytes ||
+        !reader.u16s(softU16Count, request.softEmbeds)) {
+      return failure<ClientMessage>(
+          requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
+                       "photon request trailing payload does not match its counts"));
+    }
+    request.softEmbed = {softOffset, softTokens};
   }
   if (thinking.tokens != kNoThinkingBudget)
     request.thinkingBudget = std::move(thinking);
@@ -896,6 +1053,41 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   }
   if (auto issue = validateRequest(request, limits)) {
     return failure<ClientMessage>(std::move(*issue));
+  }
+  return success(ClientMessage{std::move(request)});
+}
+
+ProtocolResult<ClientMessage>
+decodePhotonChunkEmbedRequest(const Frame &frame,
+                              const ProtocolLimits &limits) {
+  Reader reader(frame.payload);
+  PhotonChunkEmbedRequestFrame request;
+  uint32_t tokenCount = 0, weightCount = 0, salienceCount = 0;
+  if (!reader.u64(request.correlationId) || !reader.u32(request.chunkSize) ||
+      !reader.u8(request.mode) || !reader.u32(tokenCount) ||
+      !reader.u32(weightCount) || !reader.u32(salienceCount)) {
+    return failure<ClientMessage>(
+        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
+                  0, "photon chunk embed request header is truncated"));
+  }
+  if (!request.chunkSize || request.chunkSize > 2048 || request.mode > 1 ||
+      !tokenCount || tokenCount > limits.maxPromptTokens ||
+      (weightCount && weightCount != request.chunkSize) ||
+      salienceCount > 65536) {
+    return failure<ClientMessage>(
+        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidCount, 0,
+                  "photon chunk embed request parameters are out of range"));
+  }
+  uint64_t expectedBytes = 0;
+  if (!checkedMultiply(uint64_t{tokenCount} + weightCount + salienceCount,
+                       sizeof(uint32_t), expectedBytes) ||
+      reader.remaining() != expectedBytes ||
+      !reader.words(tokenCount, request.tokens) ||
+      !reader.f32s(weightCount, request.chunkWeights) ||
+      !reader.f32s(salienceCount, request.salience)) {
+    return failure<ClientMessage>(
+        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
+                  0, "photon chunk embed request payload length mismatch"));
   }
   return success(ClientMessage{std::move(request)});
 }
@@ -984,6 +1176,10 @@ std::string_view frameTypeName(FrameType type) {
     return "release_request";
   case FrameType::Stop:
     return "stop";
+  case FrameType::PhotonRequest:
+    return "photon_request";
+  case FrameType::PhotonChunkEmbedRequest:
+    return "photon_chunk_embed_request";
   case FrameType::Ready:
     return "ready";
   case FrameType::PromptProgress:
@@ -1004,6 +1200,10 @@ std::string_view frameTypeName(FrameType type) {
     return "start_failed";
   case FrameType::Warming:
     return "warming";
+  case FrameType::PhotonChunkEmbedResponse:
+    return "photon_chunk_embed_response";
+  case FrameType::HiddenState:
+    return "hidden_state";
   }
   return "unknown";
 }
@@ -1112,7 +1312,11 @@ ProtocolResult<ClientMessage> decodeFrame(Frame &&frame,
   try {
     switch (frame.type) {
     case FrameType::Request:
-      return decodeRequest(std::move(frame.payload), limits);
+      return decodeRequest(std::move(frame.payload), limits, false);
+    case FrameType::PhotonRequest:
+      return decodeRequest(std::move(frame.payload), limits, true);
+    case FrameType::PhotonChunkEmbedRequest:
+      return decodePhotonChunkEmbedRequest(frame, limits);
     case FrameType::Cancel:
       return decodeRequestEnd<CancelFrame>(frame);
     case FrameType::MaskResponse:
@@ -1164,6 +1368,10 @@ serializeEvent(const EngineEvent &event, const ProtocolLimits &limits) {
             return encodeStartFailed(value, limits);
           } else if constexpr (std::is_same_v<T, WarmingEvent>) {
             return encodeWarming(value);
+          } else if constexpr (std::is_same_v<T, PhotonChunkEmbedResponseEvent>) {
+            return encodePhotonChunkEmbedResponse(value, limits);
+          } else if constexpr (std::is_same_v<T, HiddenStateEvent>) {
+            return encodeHiddenState(value, limits);
           } else {
             return encodeStatusJson(value, limits);
           }

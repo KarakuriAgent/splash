@@ -27,7 +27,7 @@ from urllib.parse import unquote
 from install import assembly
 from install.models import ModelError
 
-from . import dialects, json_codec, serve_options, serve_record, unix_socket
+from . import dialects, json_codec, photon, serve_options, serve_record, unix_socket
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -1557,11 +1557,36 @@ def main():
             else:
                 serve_record.recovered(args.serve_record)
 
+        photon_config = (
+            photon.PhotonConfig(
+                enabled=True,
+                sidecar_path=args.photon_sidecar,
+                chunk_size=args.photon_chunk,
+                prefix_tokens=args.photon_prefix,
+                tail_tokens=args.photon_tail,
+                head_tokens_limit=args.photon_head_limit,
+                min_prompt_tokens=args.photon_min_tokens,
+                local_context=args.photon_local_context or 32768,
+            )
+            if getattr(args, "photon", False)
+            else None
+        )
+        logical_context_limit = (
+            args.max_context
+            if photon_config is not None and args.max_context is not None
+            else (
+                serve_options.MAX_CONTEXT_TOKENS
+                if photon_config is not None
+                else None
+            )
+        )
         backend = NativeBackend(
             runtime,
             tokenizer,
             request_logger=print_request,
             thinking_end=thinking_end,
+            photon_config=photon_config,
+            logical_context_limit=logical_context_limit,
         )
         # A server that serves nothing more stops as on SIGTERM and exits
         # ENGINE_STOPPED_STATUS below.
@@ -1610,6 +1635,16 @@ def main():
         tokens = served.max_context_tokens
         context = f"{tokens // 1024}K" if tokens % 1024 == 0 else f"{tokens:,}"
         mode = "" if served.vision else " · text only"
+        if backend.photon is not None:
+            logical = backend.logical_max_context()
+            logical_text = (
+                f"{logical // 1024}K" if logical % 1024 == 0 else f"{logical:,}"
+            )
+            kind = "sidecar" if backend.photon.learned else "training-free"
+            mode += (
+                f" · PHOTON({kind}, chunk={backend.photon.chunk_size}, "
+                f"prefix={backend.photon.prefix_tokens}, logical={logical_text})"
+            )
         print_status(f"Ready · {args.model} · context {context}{mode} · {address}")
         try:
             server.serve_forever()

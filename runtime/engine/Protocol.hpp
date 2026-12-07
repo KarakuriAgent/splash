@@ -37,6 +37,8 @@ enum class FrameType : uint16_t {
   StatusRequest = 0x0004,
   ReleaseRequest = 0x0005,
   Stop = 0x0006,
+  PhotonRequest = 0x0007,
+  PhotonChunkEmbedRequest = 0x0008,
 
   Ready = 0x0100,
   Start = 0x0101,
@@ -48,6 +50,8 @@ enum class FrameType : uint16_t {
   PromptProgress = 0x0108,
   StartFailed = 0x0109,
   Warming = 0x010A,
+  PhotonChunkEmbedResponse = 0x010B,
+  HiddenState = 0x010C,
 };
 
 // Request errors reject one request while preserving the stream.  An
@@ -192,6 +196,9 @@ struct RequestFrame {
   // Only a request that generates inside a thinking block has one; a score
   // request never does.
   std::optional<ThinkingBudget> thinkingBudget;
+  // Optional continuous latent embeddings (FrameType::PhotonRequest only).
+  SoftEmbedSpan softEmbed{};
+  std::vector<uint16_t> softEmbeds{};
 
   bool operator==(const RequestFrame &) const = default;
 };
@@ -266,6 +273,37 @@ struct StopFrame {
   uint64_t requestId = 0;
 
   bool operator==(const StopFrame &) const = default;
+};
+
+// Bottom-up token embedding and chunk summarization request for PHOTON.
+struct PhotonChunkEmbedRequestFrame {
+  uint64_t correlationId = 0;
+  uint32_t chunkSize = 0;
+  uint8_t mode = 0;
+  std::vector<uint32_t> tokens;
+  std::vector<float> chunkWeights;
+  std::vector<float> salience;
+
+  bool operator==(const PhotonChunkEmbedRequestFrame &) const = default;
+};
+
+struct PhotonChunkEmbedResponseEvent {
+  uint64_t correlationId = 0;
+  uint32_t hiddenSize = 0;
+  uint32_t numChunks = 0;
+  float embeddingRms = 1.0F;
+  uint8_t mode = 0;
+  std::vector<uint16_t> data;
+
+  bool operator==(const PhotonChunkEmbedResponseEvent &) const = default;
+};
+
+struct HiddenStateEvent {
+  uint64_t requestId = 0;
+  uint32_t hiddenSize = 0;
+  std::vector<uint16_t> data;
+
+  bool operator==(const HiddenStateEvent &) const = default;
 };
 
 // Sent before Ready once the engine holds its weights, as its warm-up begins and
@@ -454,11 +492,12 @@ struct StartFailedEvent {
 
 using ClientMessage = std::variant<RequestFrame, CancelFrame, MaskResponseFrame,
                                    StatusRequestFrame, ReleaseRequestFrame,
-                                   StopFrame>;
+                                   StopFrame, PhotonChunkEmbedRequestFrame>;
 using EngineEvent =
     std::variant<ReadyEvent, StartEvent, PromptProgressEvent, TokensEvent,
                  MaskRequestEvent, DoneEvent, ErrorEvent, StatusJsonEvent,
-                 StartFailedEvent, WarmingEvent>;
+                 StartFailedEvent, WarmingEvent, PhotonChunkEmbedResponseEvent,
+                 HiddenStateEvent>;
 
 struct Frame {
   FrameType type = FrameType::Request;

@@ -33,5 +33,9 @@ MODELS = DATA / "models" if PACKAGED or _NAMED else ROOT / "install/models"
 # moves: every server, an upgrade (dev/tools/install.sh) and a source build see
 # all of them, whatever data directory each runs with.
 RUNTIME = _SUPPORT / "runtime" if PACKAGED else ROOT / "build/runtime"
-PYTHON = ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
+PYTHON = (
+    Path(os.environ["SPLASH_PYTHON"])
+    if os.environ.get("SPLASH_PYTHON")
+    else ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
+)
 BINARY = ROOT / ("engine/splash" if PACKAGED else "build/splash")
