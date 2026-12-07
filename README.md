@@ -1,3 +1,93 @@
+<!-- BEGIN KARAKURIAGENT PHOTON FORK SECTION -->
+
+# Splash (KarakuriAgent `photon` branch)
+
+> [!NOTE]
+> This top section documents experimental additions on the `photon` branch of `KarakuriAgent/splash`.
+> Everything below the horizontal divider is the unmodified upstream [`incoai/splash`](https://github.com/incoai/splash) README.
+
+## PHOTON Hierarchical Context Compression & Hybrid Retrieval
+
+This branch adds a PHOTON-inspired hierarchical context compression pipeline compatible with **unmodified GGUF models** (zero `.metal` shader changes, existing wire frames unchanged), plus native support for optional learned `.photon` / GGUF sidecars:
+
+- **Protected Head & Tail**: Keeps system prompts / tool definitions (`--photon-head-limit`) and recent turns (`--photon-tail`) uncompressed.
+- **Hybrid Archive Retrieval (`--photon-retrieve`, default `2048`)**: Compresses middle archive history on a forward stride boundary (for cache stability) and restores the highest-relevance raw chunks in chronological order using **token-level BM25 + bigram IDF**, **GPU-batched chunk embeddings (`PhotonChunkEmbedRequest`)**, and a **25% top-salience quota** with neighbor window expansion.
+- **Single-Process Coexistence (`--photon-opt-in`)**: Allows one Splash process to serve normal uncompressed requests (`"photon": false`) and PHOTON-compressed requests (`"photon": true`) side by side without reloading weights or clamping the native `--max-context`.
+- **Learned Sidecar Path (`--photon-sidecar`)**: Native soft-embedding injection (`PhotonRequest`) and prefill-only final hidden-state extraction (`EXTRACT_HIDDEN` / `HiddenState`) for two-pass latent compression when a learned sidecar is provided.
+
+### Benchmark Results
+
+Measured on **Apple M4 Pro (16-core GPU)** with `Qwen4-35B-A3B-MultilingualFix-UD-Q4_K_M` under a constrained memory test budget (`--max-memory=9.2G --expert-memory=2100M --ple-memory=64M --kv-format=int8 --max-cache-disk=0 --max-concurrent-requests=4`).
+
+#### Speed (14.9K prompt tokens, streaming)
+
+| Scenario | Baseline Splash (`32K`) | PHOTON Hybrid Retrieval (`retrieve=2048`) | Speedup vs Baseline | PHOTON Latent-Only (`retrieve=0`) |
+| --- | ---: | ---: | ---: | ---: |
+| **Single 14.9K (cold)** TTFT | 20.75 s | **7.09 s** | **2.93×** | 8.03 s |
+| **Single 14.9K (cold)** Total | 26.97 s | **10.37 s** | **2.60×** | 16.11 s |
+| **Single 14.9K (warm follow-up)** TTFT | 1.70 s | **1.59 s** | **1.07×** | 2.20 s |
+| **Single 14.9K (warm follow-up)** Total | 4.50 s | **2.81 s** | **1.60×** | 4.06 s |
+| **4-Parallel × 14.9K (59.6K in)** Wall | 125.21 s | **56.34 s** | **2.22×** | 36.20 s |
+| **4-Parallel × 14.9K** Avg TTFT | 70.14 s | **30.11 s** | **2.33×** | 15.08 s |
+
+#### Accuracy (12K Needle-in-a-Haystack)
+
+| Test Case | Needle Location | Baseline Splash | PHOTON Latent-Only (training-free) | PHOTON Hybrid Retrieval (`retrieve=2048`) |
+| --- | --- | :---: | :---: | :---: |
+| 1. System rule + recent config (`42s`, `5`, `[VERIFIED-OK]`) | Head + Tail | Pass | Pass | **Pass** |
+| 2. Exact entity & number (`ORION-7492`, `Kenta Sato`, `38,500,000 JPY`) | Middle archive (50%) | Pass | Fail (`不明`) | **Pass** |
+| 3. Code function evaluation (`def calc_fee(x): return x*3+7` → `37`) | Early archive (25%) | Pass | Fail (`不明`) | **Pass** |
+| 4. Cross-lingual recall (JP query → EN log `MANGO-9918`) | Late archive (70%) | — | — | **Pass** |
+
+> **Limitations**: Hybrid retrieval excels at coding agents, log investigation, long-running bot chats, and QA over specific facts. For exhaustive whole-document aggregation (e.g., counting every occurrence across an entire 50K+ document), disable PHOTON per request (`"photon": false`) or raise `--photon-retrieve`.
+
+### Added CLI Options & API Parameters
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--photon` | `false` | Enable PHOTON hierarchical context compression and bounded-KV concurrency. |
+| `--photon-opt-in` | `false` | Requires `--photon`. Activate PHOTON only when the request body sets `"photon": true`; keeps normal requests uncompressed and preserves native `--max-context`. |
+| `--photon-retrieve TOKENS` | `2048` | Maximum raw archive tokens restored via hybrid BM25 + GPU embedding + salience retrieval (`0` = latent prefix only). |
+| `--photon-chunk TOKENS` | `64` | Tokens per compression/retrieval chunk (`4`–`2048`). |
+| `--photon-prefix TOKENS` | `8` | Soft latent prefix tokens injected when latent mode is active (`1`–`32`). |
+| `--photon-tail TOKENS` | `1024` | Recent prompt tokens kept uncompressed at full resolution (min `64`). |
+| `--photon-head-limit TOKENS` | `2048` | Maximum leading system/tool prompt tokens kept uncompressed. |
+| `--photon-min-tokens TOKENS` | `4096` | Minimum prompt length before PHOTON activates (prompts at or below this pass through unmodified). |
+| `--photon-local-context TOKENS` | `32K` | Bounded native KV window when `--photon` is enabled without `--photon-opt-in`. |
+| `--photon-sidecar PATH` | `None` | Requires `--photon`. Optional learned GGUF or `.photon` v1 hierarchy sidecar. |
+
+- **Per-request API field**: OpenAI `/v1/chat/completions` and `/v1/completions` accept an optional boolean `"photon": true | false` to override the server default per request.
+- **`/status` metadata**: When `--photon` is enabled, `/status` exposes a `"photon"` object (`enabled`, `opt_in`, `mode`, `chunk_size`, `prefix_tokens`, `retrieve_tokens`, `local_context_tokens`, `logical_context_tokens`).
+
+### Usage Examples
+
+Standalone launch via the included [`splash-photon`](splash-photon) wrapper (uses prebuilt `build/splash` without requiring Xcode):
+
+```bash
+./splash-photon serve \
+  --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+  --photon \
+  --max-concurrent-requests=4
+```
+
+Recommended settings for long-running bot chats / agents (e.g., Hermes / oMLX single-process opt-in mode):
+
+```bash
+./splash-photon serve \
+  --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M \
+  --photon \
+  --photon-opt-in \
+  --photon-head-limit=8192 \
+  --photon-tail=4096 \
+  --photon-retrieve=3072 \
+  --photon-min-tokens=16384 \
+  --max-concurrent-requests=4
+```
+
+---
+
+<!-- END KARAKURIAGENT PHOTON FORK SECTION -->
+
 # Splash
 
 [![CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
