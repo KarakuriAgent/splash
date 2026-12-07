@@ -39,7 +39,16 @@ Measured on **Apple M4 Pro (16-core GPU)** with `Qwen4-35B-A3B-MultilingualFix-U
 | 3. Code function evaluation (`def calc_fee(x): return x*3+7` → `37`) | Early archive (25%) | Pass | Fail (`不明`) | **Pass** |
 | 4. Cross-lingual recall (JP query → EN log `MANGO-9918`) | Late archive (70%) | — | — | **Pass** |
 
-> **Limitations**: Hybrid retrieval excels at coding agents, log investigation, long-running bot chats, and QA over specific facts. For exhaustive whole-document aggregation (e.g., counting every occurrence across an entire 50K+ document), disable PHOTON per request (`"photon": false`) or raise `--photon-retrieve`.
+### Limitations & Trade-offs
+
+Hybrid retrieval is well-suited for coding agents, log investigation, long-running bot chats, and QA over specific facts, where system prompts / recent turns + relevant past snippets matter most. Keep these trade-offs in mind:
+
+- **Exhaustive counting & full-document audits**: Anything outside the `--photon-retrieve` token budget is omitted from the local pass, so tasks like "count every error in a 50K log" or "audit an entire huge diff for every issue" can miss items.
+- **Whole-document summaries & detecting omissions**: Because middle chunks are pruned, tracking global narrative arc across an entire long document or spotting what is *missing* is weaker than full-context attention.
+- **Abstract / paraphrased queries over diverse prose**: Without a learned sidecar, retrieval relies on token BM25 + layer-0 static token embeddings + chunk salience. In uniform logs an anomalous record stands out via salience (as in test 4 above), but in diverse free-form conversations an abstract question with no lexical overlap can still miss a plain past remark.
+- **Implicit verbal rules in long-running chats**: Once an earlier user instruction scrolls out of `--photon-tail`, it will not be recalled unless triggered by keywords or salience. Put persistent rules/preferences in the system prompt or agent memory (`head`) so they stay protected.
+- **Training-free latent-only mode (`--photon-retrieve=0`)**: Unmodified GGUF models have not been trained to decode continuous latent prefixes, so exact detail recall drops sharply without either hybrid retrieval (`--photon-retrieve > 0`) or a learned `--photon-sidecar`.
+- **Workaround**: Use `--photon-opt-in` (e.g., exposing a separate `<model>-photon` endpoint in oMLX) so you can send `"photon": false` for exhaustive reviews and `"photon": true` for fast long-context chats on the same loaded model.
 
 ### Added CLI Options & API Parameters
 
